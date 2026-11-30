@@ -85,12 +85,12 @@ Stop never fires when a harness dies mid-turn, so a worktree whose thread died o
 
 Only `UserPromptSubmit` is used: it fires for every prompt, first or follow-up, whereas `SessionStart` fires once per session and misses follow-up turns. The hook prints nothing (Claude would inject stdout into the conversation), never fails, makes no network call and sends no ping.
 
-What it does, in a worktree with a `.grokbot` file:
+What it does, in a worktree with a [marker file](#marker-and-status-files):
 
 1. Synchronously, writes the current time to `<state>/<key>.turn_started` (`<key>` is the SHA-256 of the worktree path). The Stop hook writes `<key>.turn_ended` the same way, with the time the hook fired, so the order of the two never depends on worker queueing. A turn is *open* when `turn_started > turn_ended` (both in microseconds, so a quick start and Stop still order correctly). Registry writes carry the same time, so a delayed worker never overwrites the row of a newer start or end. The transcript path the hook receives is saved too (`<key>.transcript`); the quiet-harness check counts it as activity, which a first turn needs because no Stop has recorded one yet.
 2. In the background, under the sweep lock: adds the worktree to `markers.tsv` and writes the registry row: status `running`, `started_at`, harness, session, and the thread id through the usual resolver (`T3CODE_THREAD_ID`, T3 database, stored id; the `t3 thread show` check is cached for 10 minutes). Unlike a Stop, it does not start a sweep. The row keeps showing `running` through sweeps and approval pings until the status file is rewritten or the turn ends; the Stop hook sets the real status and clears `started_at`.
 
-**The first prompt.** A thread writes `.grokbot` with its first command, after its first prompt, so the hook finds no marker. In a T3 worktree (`T3CODE_THREAD_ID` set, or the path is under `$T3CODE_HOME/worktrees/`, default `~/.t3/worktrees/`) it saves `<state>/pending/<key>` (worktree, time, thread id, harness, session, transcript path) instead; anywhere else it does nothing. Every worker run adopts pending notes whose worktree now has a `.grokbot` (turn start, markers and registry as above) and drops those whose turn already ended, or that are 24 hours old. Stop removes its worktree's note. Cost: one marker file write per prompt, no polling; the price is that a first-turn death is only noticed when some hook runs or the launchd sweep does.
+**The first prompt.** A thread writes `.t3-callback` with its first command, after its first prompt, so the hook finds no marker. In a T3 worktree (`T3CODE_THREAD_ID` set, or the path is under `$T3CODE_HOME/worktrees/`, default `~/.t3/worktrees/`) it saves `<state>/pending/<key>` (worktree, time, thread id, harness, session, transcript path) instead; anywhere else it does nothing. Every worker run adopts pending notes whose worktree now has a marker (turn start, markers and registry as above) and drops those whose turn already ended, or that are 24 hours old. Stop removes its worktree's note. Cost: one marker file write per prompt, no polling; the price is that a first-turn death is only noticed when some hook runs or the launchd sweep does.
 
 **Dead turns in the sweep.** For a marked worktree with an open turn, the sweep takes the later of the turn start and the status file's mtime, and once that is `GROKBOT_STALL_MINUTES` old (default 45, also settable in `~/.grokbot-hooks/config`) it looks for a harness with the same `pgrep`/`lsof` check as below:
 
@@ -111,7 +111,7 @@ A thread blocked on a permission prompt has not ended its turn, so Stop never fi
 
 Both send the usual payload with status `needs_input approval <summary>` (summary: one line, at most 200 bytes) and they:
 
-- **Always ping.** No dedupe, like `needs_input`. They never read or write `.grokbot-status` or the dedupe cache, so the thread's own status is unchanged.
+- **Always ping.** No dedupe, like `needs_input`. They never write the status file or the dedupe cache, so the thread's own status is unchanged.
 - **Find the marker** in the hook's `cwd` or any parent up to the git toplevel. If the marker is gone but the worktree is in `markers.tsv`, they still ping. With neither, a delegated or agent-launched T3 thread is [routed to its parent's bot](#routing-for-marker-less-threads-and-the-pending-approvals-sweep).
 - **Never block the harness.** Everything after reading stdin runs detached; curl has a 10-second timeout; nothing is printed and the exit code is 0. The Codex handler prints no decision, so Codex still shows its own prompt.
 - **Claude summary:** the command of the last `tool_use` in the transcript (`Bash: npm publish`) when it can be read, else the notification message (`Claude needs your permission to use Bash`). The transcript is only read for this one line and is never sent.
@@ -150,14 +150,14 @@ For the `approval?` variant `N` is the threshold ("at least N minutes"), because
 
 ## Routing for marker-less threads and the pending-approvals sweep
 
-On 2026-11-10 two builder threads that an orchestrator had started with `delegate_task` waited more than 30 minutes on Claude Code permission prompts and nobody was pinged. The `Notification` hook ran and was registered in the right config dir (`~/.claude-vmg`, set as `homePath` of that T3 provider), but the builders' worktrees had no `.grokbot` marker: only the orchestrator's did. The hook logged `claude-notify no-marker <worktree>` and exited, as designed. Two changes make that case loud.
+On 2026-11-10 two builder threads that an orchestrator had started with `delegate_task` waited more than 30 minutes on Claude Code permission prompts and nobody was pinged. The `Notification` hook ran and was registered in the right config dir (`~/.claude-vmg`, set as `homePath` of that T3 provider), but the builders' worktrees had no marker: only the orchestrator's did. The hook logged `claude-notify no-marker <worktree>` and exited, as designed. Two changes make that case loud.
 
 ### Routing a prompt in a thread without a marker
 
 When an approval ping finds neither a marker nor a `markers.tsv` entry, it asks T3 which thread this is and who its parent is. In order:
 
 1. The thread: `T3CODE_THREAD_ID` from the hook's environment (Claude Code), else a lookup by worktree path (Codex).
-2. The parent chain: T3 stores `lineage.parentThreadId` for every thread, and `delegate_task` sets it to the thread that called it (`relationshipToParent: "subagent"`). The hook walks up (at most 6 levels) to the first thread whose worktree has a `.grokbot` marker or `markers.tsv` entry, or whose thread id has a row in `threads.sqlite`. That thread's bot gets the ping, with `route: "parent"` and the `sub_thread_*` and `parent_*` payload fields.
+2. The parent chain: T3 stores `lineage.parentThreadId` for every thread, and `delegate_task` sets it to the thread that called it (`relationshipToParent: "subagent"`). The hook walks up (at most 6 levels) to the first thread whose worktree has a marker or `markers.tsv` entry, or whose thread id has a row in `threads.sqlite`. That thread's bot gets the ping, with `route: "parent"` and the `sub_thread_*` and `parent_*` payload fields.
 3. Fallback, for a thread an agent launched over MCP (`createdBy: agent`, `creationSource: mcp`) without a bot-owned ancestor: the bot with the newest registry row in the same T3 project, `route: "project"`. Threads you started in the T3 window or on your phone (`createdBy: user`) never use it, so your own sessions do not ping a bot.
 
 A bot only counts when it has a webhook file (`~/.grokbot-hooks/<bot>.env`). Nothing is written to the routed worktree: no marker, no `markers.tsv` line, no registry row. `notify.log` shows `<harness> route=parent bot=<bot> sub=<id> parent=<id> <worktree>` for each routed ping, and `no-marker` when nothing matched. Only approval pings and the sweep below route this way; Stop and dead-turn handling still need the marker, because T3 already reports a delegated thread's finished turn to the thread that delegated it.
@@ -178,17 +178,30 @@ send one ping: status `stalled <N>m approval_pending <kind>`, `harness: "sweep"`
 
 This is the safety net for prompts that no hook reported: a harness whose config dir has no hook registered, a hook that failed, or a provider that sends no event.
 
+## Marker and status files
+
+| File | Read in this order, first match wins |
+| --- | --- |
+| Marker (names the bot) | `.t3-callback`, `.atoll` (or `.atoll/marker.json`, see [atoll.md](atoll.md#marker-and-status-files)), `.grokbot` |
+| Status | `.t3-status`, `.atoll-status`, `.grokbot-status` |
+
+`.t3-callback` and `.t3-status` are the names to use. The old names `.grokbot` and
+`.grokbot-status` still work during the transition; when both are present, the
+new file wins. Everything that reads these files follows this order: turn-start
+and turn-end hooks, approval pings, parent routing and the sweeps. The hook never
+writes them.
+
 ## What the script does
 
 `hooks/notify.sh <harness>`:
 
 1. Reads the hook JSON from stdin and takes `cwd` from it (falls back to the current directory).
 2. Finds the git worktree root for that directory.
-3. If there is a `.grokbot` file at the root:
-   - Reads the bot name from its first line. Only `a-z`, `0-9`, `-` and `_` are kept, so the name can only point at a file inside `~/.grokbot-hooks`.
+3. If there is a `.t3-callback` file (or another [marker](#marker-and-status-files)) at the root:
+   - Reads the bot name from its first line (the `agent` field for `.atoll`). Only `a-z`, `0-9`, `-` and `_` are kept, so the name can only point at a file inside `~/.grokbot-hooks`.
    - Records `worktree<TAB>bot` in `~/.grokbot-hooks/markers.tsv` (mode 600, one line per worktree, at most 500 lines, rewritten only when something changed).
-   - Reads up to 2000 bytes of `.grokbot-status`, or uses `turn_ended_no_status` if the file is missing.
-4. If there is no `.grokbot` file:
+   - Reads up to 2000 bytes of `.t3-status` (or another [status file](#marker-and-status-files)), or uses `turn_ended_no_status` if there is none.
+4. If there is no marker file:
    - If `markers.tsv` has an entry for this exact path, the worktree was removed or the session is running in an old path. It uses that bot and the status `worktree_missing <path> ...`. A sweep first checks [whether the removal was on purpose](#removed-worktrees-only-open-work-is-reported).
    - Otherwise it logs `no-marker <path>` and exits. Nothing is sent.
 5. Writes one line to `~/.grokbot-hooks/notify.log`.
@@ -232,7 +245,7 @@ GROKBOT_SKIP_WORKTREE_MISSING=1
 
 Two real failures led to `markers.tsv`:
 
-1. **A thread removed its own worktree during cleanup.** When that turn ended, the `.grokbot` marker was already gone, so no callback fired.
+1. **A thread removed its own worktree during cleanup.** When that turn ended, the marker was already gone, so no callback fired.
 2. **A thread was reused for a new task in a new worktree.** The harness session's working directory stayed on the old, deleted path, so the hook never saw the new marker.
 
 Both were silent, because a no-marker run was only logged in debug mode. Now the hook remembers every marked worktree, still reports a known one as `worktree_missing`, and always logs unknown no-marker runs. The two working rules in [grokbot-side.md](grokbot-side.md) keep these cases rare in the first place.
@@ -264,7 +277,7 @@ Both were silent, because a no-marker run was only logged in debug mode. Now the
 | Field | Meaning |
 | --- | --- |
 | `event` | Always `t3_turn_ended`, including plain CLI callbacks, for compatibility. |
-| `bot` | Bot name from the `.grokbot` marker. |
+| `bot` | Bot name from the [marker file](#marker-and-status-files). |
 | `harness` | The argument the hook was called with: `codex`, `claude`, `unknown`, `claude-notify`, `codex-permission`, or `sweep`. |
 | `worktree` | Absolute path of the worktree root. |
 | `cwd` | Original hook working directory, with `$PWD` fallback. Not normalized to the git root. Empty for sweeps. |
@@ -277,7 +290,7 @@ Both were silent, because a no-marker run was only logged in debug mode. Now the
 | `thread_id` | The T3 thread behind this worktree. Empty when it could not be found; fall back to `branch` and `worktree`. Plain Claude Code and Codex CLI sessions have no T3 thread, so it is empty there. |
 | `thread_title`, `project_id` | Title and T3 project id of that thread. Empty when unknown. |
 | `thread_source` | How the id was found: `env` (T3 put `T3CODE_THREAD_ID` in the hook's environment), `t3db` (read-only lookup by worktree path), or empty. |
-| `route` | How the ping found its bot: `marker` (`.grokbot` in the worktree), `map` (the worktree is in `markers.tsv` but its marker is gone), `parent` (the thread has no marker; its parent thread's bot), `project` (no marked ancestor; the project's most recent bot), or empty for older senders. |
+| `route` | How the ping found its bot: `marker` (a marker file in the worktree), `map` (the worktree is in `markers.tsv` but its marker is gone), `parent` (the thread has no marker; its parent thread's bot), `project` (no marked ancestor; the project's most recent bot), or empty for older senders. |
 | `sub_thread_id`, `sub_thread_title` | Only on `parent` and `project` routes: the T3 thread that needs attention. It is not one of the bot's marked worktrees, so read it with `t3_thread_read` before anything else. `thread_id` and `thread_title` name the same thread. Empty otherwise. |
 | `parent_thread_id`, `parent_thread_title`, `parent_worktree` | Only on the `parent` route: the ancestor thread (the one whose worktree holds the marker, so usually the thread that called `delegate_task`) and its worktree. Empty otherwise. |
 | `my_open_threads` | At most `GROKBOT_SUMMARY_MAX` (default 8) lines `thread id\|status word\|branch\|title`, newest first, for this bot only: open threads, `done` ones until T3 settles or archives them, and `worktree_missing`. `-` stands for an unknown id. The title is cut to 40 characters and `\|` inside values becomes `/`. |
@@ -314,12 +327,12 @@ Settings (environment or `~/.grokbot-hooks/config`): `GROKBOT_REGISTRY=0` turns 
 | `needs_input` | The agent needs a decision. The rest is the question and options. |
 | `failed` | The agent is stuck. The rest says what blocked it. |
 | `stalled` | No status change or successful ping for 45 minutes (override: `GROKBOT_STALL_MINUTES`), with no running harness. One attempt per revision. |
-| `turn_ended_no_status` | The worktree has a marker but no `.grokbot-status`. Read the thread. |
+| `turn_ended_no_status` | The worktree has a marker but no status file (`.t3-status`). Read the thread. |
 | `needs_input approval <summary>` | Mid-turn: the harness is blocked on an approval or input prompt. Sent by `claude-notify` / `codex-permission`, harness field is that mode name. A bot cannot answer it; tell the human. |
 | `stalled <N>m turn_died <status>` | Sweep only: a turn started (turn-start hook) and never ended, no harness is running, and nothing changed for N minutes (default 45). Sent even if the old status was `done` or `waiting`. Once per dead turn. `<status>` is the worktree's last status text, `no_status` if there is none. Treat like `failed`. See [Turn-start hook](#turn-start-hook). |
 | `stalled <N>m approval_pending <kind>` | Sweep only (`harness: "sweep"`): T3's own list shows a request of that `kind` (`command`, `user_input`, ...) waiting for a human for N minutes. Once per request. See [pending approvals](#routing-for-marker-less-threads-and-the-pending-approvals-sweep). |
 | `stalled <N>m approval? <status>` | Sweep only (`harness: "sweep"`): a harness is running but nothing has changed for N minutes; it may be blocked on an approval prompt. `<status>` is the worktree's last status text. |
-| `worktree_missing` | The worktree is known from `markers.tsv` but has no marker now (removed, or the session's cwd is an old path). The full text is `worktree_missing worktree <path> no longer has a .grokbot marker (deleted or moved); read the thread for its real state`. `branch` is usually empty. The sweep does not send it for [removals on purpose](#removed-worktrees-only-open-work-is-reported). Read the thread. |
+| `worktree_missing` | The worktree is known from `markers.tsv` but has no marker now (removed, or the session's cwd is an old path). The full text is `worktree_missing worktree <path> no longer has a marker (deleted or moved); read the thread for its real state`. `branch` is usually empty. The sweep does not send it for [removals on purpose](#removed-worktrees-only-open-work-is-reported). Read the thread. |
 
 Request headers in Grok Bot mode: `Content-Type: application/json` and, if set, `Authorization: <value from set-webhook.sh>`.
 
@@ -339,7 +352,7 @@ What the log lines mean:
 
 | Line | Meaning |
 | --- | --- |
-| `... codex no-marker /path` | Hook ran, but the folder has no `.grokbot` and is not in `markers.tsv`. Normal for your own sessions. For a bot thread, it means the marker was never written, or the session is in a path the hook has never seen. |
+| `... codex no-marker /path` | Hook ran, but the folder has no marker file and is not in `markers.tsv`. Normal for your own sessions. For a bot thread, it means the marker was never written, or the session is in a path the hook has never seen. |
 | `... status=worktree_missing worktree /path ...` | Known worktree, marker gone. The bot was notified and should read the thread. |
 | `... codex bot=codexbot branch=... status=done` | Hook ran in a bot worktree. |
 | `... codexbot webhook http=200` | Callback delivered. |

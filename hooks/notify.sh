@@ -35,9 +35,11 @@ REG_ENV_THREAD="${T3CODE_THREAD_ID:-}"
 # Prefer jq from PATH, fall back to /usr/bin/jq. Hooks often run with a minimal PATH.
 JQ="$(command -v jq 2>/dev/null || echo /usr/bin/jq)"
 
-# Marker and status files. `.atoll` ({"agent":"name","issue":"AP-1"}) and `.atoll-status` are the
-# current names; `.grokbot` and `.grokbot-status` stay readable while bots move over. A worktree
-# whose `.atoll` is a folder (Atoll CLI context) keeps the marker in `.atoll/marker.json`.
+# Marker and status files, first match wins:
+#   marker: .t3-callback (bot name), .atoll ({"agent":"name","issue":"AP-1"}), .grokbot (old)
+#   status: .t3-status, .atoll-status, .grokbot-status (old)
+# The old names stay readable while bots move over. A worktree whose `.atoll` is a folder (Atoll CLI
+# context) keeps that marker in `.atoll/marker.json`. The Atoll issue always comes from `.atoll`.
 atoll_marker_file() {
   if [ -d "$1/.atoll" ]; then
     [ ! -f "$1/.atoll/marker.json" ] || printf '%s' "$1/.atoll/marker.json"
@@ -47,6 +49,7 @@ atoll_marker_file() {
 }
 marker_file() {
   local f
+  [ ! -f "$1/.t3-callback" ] || { printf '%s' "$1/.t3-callback"; return; }
   f="$(atoll_marker_file "$1")"
   if [ -n "$f" ] && [ -n "$("$JQ" -r '.agent | strings' "$f" 2>/dev/null)" ]; then
     printf '%s' "$f"
@@ -61,7 +64,7 @@ marker_bot() {
   f="$(marker_file "$1")"
   case "$f" in
     '') ;;
-    */.grokbot) head -n1 "$f" 2>/dev/null | tr -cd 'a-z0-9_-' ;;
+    */.t3-callback|*/.grokbot) head -n1 "$f" 2>/dev/null | tr -cd 'a-z0-9_-' ;;
     *) "$JQ" -r '.agent | strings' "$f" 2>/dev/null | head -n1 | tr -cd 'a-z0-9_-' ;;
   esac
 }
@@ -71,7 +74,9 @@ marker_issue() {
   [ -z "$f" ] || "$JQ" -r '.issue | strings' "$f" 2>/dev/null | head -n1 | tr -cd 'A-Za-z0-9#-' | head -c 64
 }
 status_file() {
-  if [ -f "$1/.atoll-status" ]; then printf '%s' "$1/.atoll-status"; else printf '%s' "$1/.grokbot-status"; fi
+  if [ -f "$1/.t3-status" ]; then printf '%s' "$1/.t3-status"
+  elif [ -f "$1/.atoll-status" ]; then printf '%s' "$1/.atoll-status"
+  else printf '%s' "$1/.grokbot-status"; fi
 }
 
 # Atoll (docs/atoll.md). Optional: without atoll-lib.sh next to this script every ping goes direct.
@@ -647,7 +652,7 @@ start_turn() {
   registry_resolve "$ROOT" "${4:-}"
 }
 
-# Turn starts seen before the worktree had a .grokbot marker (a thread writes it with its first
+# Turn starts seen before the worktree had a marker (a thread writes it with its first
 # command, after its first prompt). $STATE/pending/<key> holds: worktree, microseconds, thread id, harness,
 # session id, transcript path. Once the marker exists the start is adopted as if the hook had seen it; if the turn
 # has already ended meanwhile (Stop writes turn_ended) it is just dropped. Unclaimed ones expire.
@@ -805,7 +810,7 @@ locked_worker() {
 }
 
 # Approval prompts: claude-notify (Claude Code Notification) and codex-permission (Codex
-# PermissionRequest). Always ping, never dedupe, never touch .grokbot-status or the dedupe
+# PermissionRequest). Always ping, never dedupe, never write the status file or the dedupe
 # cache. Runs without the sweep lock so the ping is not queued behind a sweep.
 approval_summary() {
   # Sets SUMMARY (one line, 200 bytes at most) and MESSAGE. Returns 1 for notifications that
@@ -921,7 +926,7 @@ hook_turn_start() {
     rm -f "$STATE/pending/$key"
     return 0
   fi
-  # No marker yet. A thread writes .grokbot with its first command, after its first prompt, so
+  # No marker yet. A thread writes .t3-callback with its first command, after its first prompt, so
   # remember the start for T3 worktrees only; the next sweep adopts it once the marker exists.
   is_t3_worktree "$CURRENT" || return 1
   mkdir -p "$STATE/pending" 2>/dev/null || return 1

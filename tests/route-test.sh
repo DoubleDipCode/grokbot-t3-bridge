@@ -335,6 +335,19 @@ sweep
 count 0
 mv "$GROKBOT_HOOKS_DIR/registry-lib.sh.off" "$GROKBOT_HOOKS_DIR/registry-lib.sh"
 
+# --- 11. The parent's marker under the new name, alone and next to the old one (new wins). ---
+: > "$CALLS"
+mv "$WP/.grokbot" "$WP/.t3-callback"
+rm "$GROKBOT_HOOKS_DIR/markers.tsv"                      # only the marker file can name the bot
+approve "$WA" builder-a
+count 1
+[ "$(last .bot)" = orcy ] && [ "$(last .route)" = parent ] && [ "$(last .parent_worktree)" = "$WP" ] || fail "new parent marker: $(tail -n1 "$CALLS")"
+printf 'tooly\n' > "$WP/.t3-callback"; printf 'orcy\n' > "$WP/.grokbot"
+approve "$WA" builder-a
+count 2
+[ "$(last .bot)" = tooly ] && [ "$(last .route)" = parent ] || fail "both parent markers: $(tail -n1 "$CALLS")"
+rm "$WP/.t3-callback"
+
 if [ "${ROUTE_MODE:-}" != openbot ]; then
   ROUTE_MODE=openbot bash "$0" || exit 1
 fi

@@ -9,6 +9,8 @@ debug
 *.bak-grokbot-*
 
 # Bot marker files, in case this repo itself is worked on by a bot
+.t3-callback
+.t3-status
 .grokbot
 .grokbot-status
 

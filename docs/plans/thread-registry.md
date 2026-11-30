@@ -83,7 +83,7 @@ launchd sweeps have no `T3CODE_*` env, so they rely on the cache and the default
 path.
 
 **Fallback I considered and didn't pick as the default:** a correlation token in
-`.grokbot` line 2. The launching bot only gets the thread id after
+`.t3-callback` line 2. The launching bot only gets the thread id after
 `t3_thread_launch` returns, so it would have to record a token-to-thread mapping
 itself, which is the manual registry work we want to avoid. Keep it only as an
 escape hatch if T3 removes both the env var and the DB layout. In that case the
@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS threads (
   branch        TEXT,
   harness       TEXT,                     -- claude | codex | sweep (last writer)
   session_id    TEXT,
-  status_word   TEXT,                     -- first word of .grokbot-status (or stalled/stale/worktree_missing)
+  status_word   TEXT,                     -- first word of .t3-status (or stalled/stale/worktree_missing)
   status_note   TEXT,                     -- rest of status, 300 chars max
   last_message  TEXT,                     -- 300 chars max
   pr_url        TEXT,

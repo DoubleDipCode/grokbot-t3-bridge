@@ -31,17 +31,20 @@ brief, a prompt, a log or a command line. I will enter them myself in a terminal
      Do not read or send transcript contents. Sweep callbacks have empty session_id,
      transcript_path, and cwd; never reuse the current session for another worktree.
    - Resolves the git top-level of that directory (falls back to the directory itself).
-   - If <toplevel>/.grokbot exists:
+   - The marker is <toplevel>/.t3-callback and the status file <toplevel>/.t3-status.
+     If either is missing, read its old name instead (.grokbot, .grokbot-status), so
+     bots set up earlier keep working; when both exist, the new one wins.
+   - If a marker exists:
      - Reads the bot name from its first line and strips everything except
        a-z, 0-9, "-" and "_".
      - Records "<toplevel><TAB><bot>" in ~/.grokbot-hooks/markers.tsv (mode 600).
        Exact match on the path column, one line per worktree (replace, don't
        duplicate), write via a temp file + mv, cap it at a few hundred lines.
-     - Reads up to 2000 bytes of <toplevel>/.grokbot-status. If it is missing, uses
+     - Reads up to 2000 bytes of the status file. If there is none, uses
        the status "turn_ended_no_status".
    - If there is no marker but markers.tsv has an exact entry for <toplevel>, the
      worktree was removed or the session is running in an old path. Use that bot and
-     the status "worktree_missing worktree <toplevel> no longer has a .grokbot marker
+     the status "worktree_missing worktree <toplevel> no longer has a marker
      (deleted or moved); read the thread for its real state".
    - If there is no marker and no entry: always append "<time> <harness> no-marker
      <toplevel>" to notify.log (no debug flag), then exit 0 without sending anything.
@@ -141,9 +144,9 @@ brief, a prompt, a log or a command line. I will enter them myself in a terminal
 7. Brief footer
    End every task brief with these rules for the coding agent:
    - First step, at the worktree root:
-       echo '<botname>' > .grokbot
-       echo '.grokbot*' >> "$(git rev-parse --git-common-dir)/info/exclude"
-   - Before ending every turn, overwrite .grokbot-status. Use waiting <what> only when a timer or webhook will wake
+       echo '<botname>' > .t3-callback
+       printf '%s\n' .t3-callback .t3-status >> "$(git rev-parse --git-common-dir)/info/exclude"
+   - Before ending every turn, overwrite .t3-status. Use waiting <what> only when a timer or webhook will wake
      the thread; use idle, milestone <what>, done <PR URL>, needs_input <question>,
      or failed <reason> for actionable updates.
    - If a decision is needed, write needs_input and end the turn. Do not wait inside

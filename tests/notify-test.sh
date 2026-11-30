@@ -274,4 +274,58 @@ run sweep; total 4
 last .status | grep -q '^stalled [0-9]*m milestone orphan$' || { echo "FAIL: plain stall: $(last .status)"; exit 1; }
 unset GROKBOT_STALL_MINUTES
 
+# ---- File names: .t3-callback/.t3-status, the old .grokbot ones, and both -----------------
+rm -rf "$GROKBOT_STATE_DIR" "$GROKBOT_HOOKS_DIR/markers.tsv" "$GROKBOT_HOOKS_DIR"/threads.sqlite*
+: > "$CALLS"
+before_total=0
+cp "$GROKBOT_HOOKS_DIR/test.env" "$GROKBOT_HOOKS_DIR/newbot.env"
+cp "$GROKBOT_HOOKS_DIR/test.env" "$GROKBOT_HOOKS_DIR/oldbot.env"
+N="$TMP/names"
+mkdir -p "$N/sub" && git -C "$N" init -q
+turn_end() { approve claude "$(jq -n --arg cwd "$N" '{cwd:$cwd}')"; }
+sent() { # <count> <bot> <status> <what>
+  total "$1"
+  [ "$(last .bot)" = "$2" ] && [ "$(last .status)" = "$3" ] || { echo "FAIL: $4: bot=$(last .bot) status=$(last .status)"; exit 1; }
+}
+# New names only. The hook creates neither file, old or new.
+printf 'newbot\n' > "$N/.t3-callback"
+turn_end; sent 1 newbot turn_ended_no_status 'new marker, no status file'
+[ ! -e "$N/.t3-status" ] && [ ! -e "$N/.grokbot-status" ] && [ ! -e "$N/.grokbot" ] || { echo 'FAIL: hook wrote a file'; exit 1; }
+printf 'done new' > "$N/.t3-status"
+turn_end; sent 2 newbot 'done new' 'new names only'
+# Old names only.
+rm "$N/.t3-callback" "$N/.t3-status"
+printf 'oldbot\n' > "$N/.grokbot"
+printf 'done old' > "$N/.grokbot-status"
+turn_end; sent 3 oldbot 'done old' 'old names only'
+[ ! -e "$N/.t3-callback" ] && [ ! -e "$N/.t3-status" ] || { echo 'FAIL: hook wrote a new-name file'; exit 1; }
+# Marker and status fall back to the old name separately.
+printf 'newbot\n' > "$N/.t3-callback"
+printf 'done mixed 1' > "$N/.grokbot-status"
+turn_end; sent 4 newbot 'done mixed 1' 'new marker, old status'
+rm "$N/.t3-callback"
+printf 'done mixed 2' > "$N/.t3-status"
+turn_end; sent 5 oldbot 'done mixed 2' 'old marker, new status'
+# Both present: the new files win, over the Atoll names too.
+printf 'newbot\n' > "$N/.t3-callback"
+printf 'needs_input new' > "$N/.t3-status"
+turn_end; sent 6 newbot 'needs_input new' 'both: new wins'
+printf '{"agent":"oldbot"}\n' > "$N/.atoll"
+printf 'done atoll' > "$N/.atoll-status"
+turn_end; sent 7 newbot 'needs_input new' 'new wins over .atoll'
+rm "$N/.atoll" "$N/.atoll-status"
+# Approval prompts find the new marker from a subdirectory and leave the status files alone.
+approve codex-permission "$(jq -n --arg cwd "$N/sub" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}')"
+sent 8 newbot 'needs_input approval Bash: ls' 'approval, both present'
+rm "$N/.grokbot" "$N/.grokbot-status"
+approve claude-notify "$(jq -n --arg cwd "$N/sub" '{cwd:$cwd,notification_type:"permission_prompt",message:"Claude needs your permission to use Edit"}')"
+sent 9 newbot 'needs_input approval Claude needs your permission to use Edit' 'approval, new names only'
+[ "$(cat "$N/.t3-status")" = 'needs_input new' ] && [ ! -e "$N/.grokbot-status" ] || { echo 'FAIL: approval touched a status file'; exit 1; }
+# A removed new-name marker is reported through the marker map.
+rm "$N/.t3-callback"
+turn_end; total 10
+[ "$(last .bot)" = newbot ] && [ "$(last .route)" = map ] || { echo "FAIL: new marker removed: $(tail -n1 "$CALLS")"; exit 1; }
+last .status | grep -q '^worktree_missing ' || { echo "FAIL: new marker removed status: $(last .status)"; exit 1; }
+
+printf 'PASS: .t3-callback/.t3-status (new only, old only, mixed, both, approval, removed marker)\n'
 printf 'PASS: approval pings (Claude Notification, Codex PermissionRequest, filtering, no dedupe), stall sweep, inherited lock on worker death, concurrency, abandoned lock, waiting, idle, dedupe, urgent repeats, unknown, milestone, byte identity, stale sweep/reset, missing marker\n'

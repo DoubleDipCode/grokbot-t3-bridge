@@ -24,18 +24,20 @@ Do not paste the URL or key into a chat, a brief or a prompt. They only belong i
 
 ## 2. Brief additions
 
-Every brief the bot sends with `t3_thread_launch` ends with [templates/brief-footer.md](../templates/brief-footer.md). It asks the coding agent to:
+Every brief the bot sends with `t3_thread_launch` ends with [templates/brief-footer.md](../templates/brief-footer.md), which uses the [Atoll form](atoll.md#marker-and-status-files) of the files. With the plain files, it asks the coding agent to:
 
-1. **First step:** write the `.grokbot` marker and exclude it from git:
+1. **First step:** write the `.t3-callback` marker and exclude both files from git:
 
    ```bash
-   echo '<bot-name>' > .grokbot
-   echo '.grokbot*' >> "$(git rev-parse --git-common-dir)/info/exclude"
+   echo '<bot-name>' > .t3-callback
+   printf '%s\n' .t3-callback .t3-status >> "$(git rev-parse --git-common-dir)/info/exclude"
    ```
 
    `--git-common-dir` matters: in a worktree, `.git` is a file, and `info/exclude` lives in the main repo's git directory.
 
-2. **Before ending every turn:** overwrite `.grokbot-status` with `done`, `needs_input` or `failed` on the first line and a note below.
+2. **Before ending every turn:** overwrite `.t3-status` with `done`, `needs_input` or `failed` on the first line and a note below.
+
+   The old names `.grokbot` and `.grokbot-status` still work during the transition; when both are present, the new file wins. Run `./install.sh` again before briefing the new names: an older installed hook does not read them.
 
 3. **If it needs a decision:** write `needs_input` and end the turn instead of waiting inside T3. Ending the turn is what fires the hook. A thread that sits and waits never calls back.
 
@@ -49,7 +51,7 @@ Launch with `runtimeMode: "full-access"` and a worktree workspace. See [t3-mcp-s
 
 **One thread per task. Never reuse a thread in a new worktree.** A harness session keeps the working directory it was started in. If a bot sends a finished thread a new task and the agent moves to a new worktree, its turns still end with the old path as `cwd`. The hook looks for the marker in the old, often deleted, path and never sees the new one. Launch a new thread for each task instead.
 
-**A thread never removes its own worktree.** If the agent runs `git worktree remove` on its own worktree, the `.grokbot` marker is gone before the turn ends. The bot removes the worktree after the thread's final turn, as described under cleanup below.
+**A thread never removes its own worktree.** If the agent runs `git worktree remove` on its own worktree, the marker is gone before the turn ends. The bot removes the worktree after the thread's final turn, as described under cleanup below.
 
 The hook has a fallback for both cases: it remembers every marked worktree in `~/.grokbot-hooks/markers.tsv` and reports a known worktree without a marker as `worktree_missing`. That fallback only tells the bot that something ended. Following the rules keeps the normal `done` / `needs_input` / `failed` status working.
 
@@ -69,10 +71,10 @@ Keep it infrequent. It is a safety net, not a replacement for the hook.
 
 Once the PR is merged and the coding thread has had its final turn, the bot cleans up. The coding thread itself does not do this (see the rules above).
 
-1. Launch a short cleanup thread in the project root (`workspaceStrategy: {"type": "root"}`), with no `.grokbot` marker, and a brief like:
+1. Launch a short cleanup thread in the project root (`workspaceStrategy: {"type": "root"}`), with no marker, and a brief like:
 
    ```text
-   Do not create a .grokbot file. Run:
+   Do not create a marker file (.t3-callback, .atoll or .grokbot). Run:
      git worktree remove <path>        (no --force: stop and report if it is not clean)
      git branch -d <branch>            (lowercase -d: only deletes a merged branch)
    Report what you did and end the turn.
@@ -82,7 +84,7 @@ Once the PR is merged and the coding thread has had its final turn, the bot clea
 2. Delete the remote branch if GitHub did not already.
 3. Settle or archive both threads with `t3_thread_organize`.
 
-Leaving old worktrees around also leaves old `.grokbot` markers around, and any later turn in them would wake the bot again.
+Leaving old worktrees around also leaves old markers around, and any later turn in them would wake the bot again.
 
 
 The sweep can send `stalled <minutes>m <original status>` after 45 minutes
