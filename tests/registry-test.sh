@@ -263,6 +263,74 @@ hook claude "$W1" 'idle r1' tid1
 hook claude "$W1" 'idle r2' tid1
 expect "$(REG "SELECT thread_id FROM threads WHERE worktree='$WL'")" tidL 'older unresolved row eventually resolved'
 
+# ---- 12c. Root checkout threads (no worktree path): own env id, never stored for the folder --------
+sqlite3 "$GROKBOT_T3_DB" "CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT);"
+R="$(mkworktree root test)"
+sqlite3 "$GROKBOT_T3_DB" "INSERT INTO projection_projects VALUES('proj-root','$R',NULL),('proj-other','$TMP/another-repo',NULL);"
+root_fixture() { # id title [project]
+  jq -n --arg id "$1" --arg title "$2" --arg p "${3:-proj-root}" \
+    '{thread:{threadId:$id,projectId:$p,title:$title,worktreePath:null,archived:false,settled:false,status:"running"}}' > "$FAKE_T3/$1.json"
+}
+db_root_thread() { # id title: T3's database record of a root thread
+  sqlite3 "$GROKBOT_T3_DB" "INSERT INTO orchestration_v2_projection_threads VALUES('$1','proj-root','$2','2026-11-05T10:00:00Z',NULL,NULL,json_object('worktreePath',NULL));"
+}
+stored() { REG "SELECT COALESCE(thread_id,'none') FROM threads WHERE worktree='$R'"; }
+rm -f "$GROKBOT_STATE_DIR/t3cli.fail"
+root_fixture rootA 'Root thread A'; root_fixture rootB 'Root thread B'
+hook claude "$R" 'idle root a' rootA
+expect "$(last .thread_id)" rootA 'root thread gets its env id'
+expect "$(last .thread_source)" env 'root thread source'
+expect "$(last .thread_title)" 'Root thread A' 'root thread title'
+expect "$(last .project_id)" proj-root 'root thread project'
+expect "$(stored)" none 'root thread id not stored'
+hook claude "$R" 'idle root b' rootB
+expect "$(last .thread_id)" rootB 'second root thread gets its own id'
+expect "$(last .thread_title)" 'Root thread B' 'second root thread title'
+hook claude "$R" 'idle root a again' rootA
+expect "$(last .thread_id)" rootA 'first root thread again'
+hook codex "$R" 'idle root no env'
+expect "$(last .thread_id)" '' 'no env id: another root thread id is not reused'
+# A root thread of a project rooted elsewhere is not this folder's thread.
+root_fixture rootX 'Elsewhere' proj-other
+hook claude "$R" 'idle root wrong project' rootX
+expect "$(last .thread_id)" '' 'root thread of another project rejected'
+# Project lookup fails: the env id is kept unchecked, still not stored.
+root_fixture rootU 'Unknown project' proj-missing
+hook claude "$R" 'idle root unknown project' rootU
+expect "$(last .thread_id)" rootU 'project lookup failed: env id kept'
+expect "$(stored)" none 'unchecked root thread id not stored'
+GROKBOT_T3_DB_LOOKUP=0 hook claude "$R" 'idle root no db' rootA
+expect "$(last .thread_id)" rootA 'database lookup off: env id kept'
+expect "$(stored)" none 'database lookup off: not stored'
+# A worktree thread whose folder equals the root does not take over a root thread's callback.
+db_thread wtInRoot "$R" 'Stale worktree record'
+hook claude "$R" 'idle root with db rival' rootU
+expect "$(last .thread_id)" rootU 'unchecked root env id not replaced by a database match'
+sqlite3 "$GROKBOT_T3_DB" "DELETE FROM orchestration_v2_projection_threads WHERE thread_id='wtInRoot';"
+# CLI down: T3's database still shows it is a root thread.
+db_root_thread rootD 'Root thread D'
+touch "$FAKE_T3/DOWN"
+hook claude "$R" 'idle root cli down' rootD
+expect "$(last .thread_id)" rootD 'CLI down: root env id kept'
+expect "$(last .thread_title)" 'Root thread D' 'CLI down: database title'
+expect "$(stored)" none 'CLI down: root thread id not stored'
+# CLI down and nothing in the database: stored unchecked, dropped once T3 says it is a root thread.
+hook claude "$R" 'idle root unknowable' rootA
+expect "$(stored)" rootA 'nothing known: stored unchecked'
+rm -f "$FAKE_T3/DOWN" "$GROKBOT_STATE_DIR/t3cli.fail"
+hook codex "$R" 'idle root recheck'
+expect "$(last .thread_id)" '' 'stored root thread id not handed to another session'
+expect "$(stored)" none 'stored root thread id dropped'
+# Approval pings resolve the same way.
+before=$(wc -l < "$CALLS" | tr -d ' ')
+jq -n --arg cwd "$R" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}' | env T3CODE_THREAD_ID=rootB bash "$REPO/hooks/notify.sh" codex-permission
+for ((i=0; i<500; i++)); do [ "$(wc -l < "$CALLS" | tr -d ' ')" -gt "$before" ] && break; sleep 0.02; done
+expect "$(last .thread_id)" rootB 'root thread approval ping'
+# Worktree threads are unchanged: stored, and another folder's thread is still rejected.
+hook claude "$W1" 'idle worktree after root' tid1
+expect "$(last .thread_id)" tid1 'worktree thread unchanged'
+expect "$(REG "SELECT thread_id FROM threads WHERE worktree='$W1'")" tid1 'worktree thread still stored'
+
 # ---- 13. notify.sh without registry-lib.sh still works (partial install) -------------------------
 mkdir -p "$TMP/partial"
 cp "$REPO/hooks/notify.sh" "$TMP/partial/"
@@ -288,4 +356,4 @@ sweep
 expect "$(REG "SELECT bot||'|'||status_word||'|'||status_note FROM threads WHERE worktree='$WN'")" 'test|needs_input|new names' 'row from new names'
 expect "$(REG "SELECT status_word FROM threads WHERE worktree='$W2'")" failed 'row from old name only'
 
-echo 'PASS: thread registry (env id, db lookup, CLI check/mismatch/down/breaker, fail-soft, approval, summary scope/cap, settled/removed/prune, SQL safety, markers.tsv migration, switches, partial install)'
+echo 'PASS: thread registry (env id, db lookup, CLI check/mismatch/down/breaker, fail-soft, approval, summary scope/cap, settled/removed/prune, SQL safety, markers.tsv migration, switches, root checkout threads, partial install, new file names)'
