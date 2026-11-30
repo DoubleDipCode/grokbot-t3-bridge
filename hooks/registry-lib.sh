@@ -16,6 +16,8 @@
 #   3. The id already stored for the worktree.
 # A candidate is then checked against T3's own CLI (`t3 thread show <id> --json`), which must report
 # the same worktree. If the CLI is unavailable the candidate is used unchecked.
+# A thread in a project's root checkout has no worktree path. Its env id is accepted when the hook's
+# root is the project's workspace root. Root threads share that folder, so their id is never stored.
 #
 # Config (environment or ~/.grokbot-hooks/config):
 #   GROKBOT_REGISTRY=0         turn the registry off (payload thread fields are then empty)
@@ -261,11 +263,40 @@ reg_db_lookup() {
   [ -n "$DB_ID" ]
 }
 
+# reg_project_root <root> <project id>: is <root> the project's workspace root? T3's CLI cannot say,
+# so this reads T3's database. Returns 0 (yes), 1 (no) or 2 (unknown).
+reg_project_root() {
+  local ws
+  [ -n "$2" ] || return 2
+  reg_q "$2"
+  ws="$(reg_t3_query "SELECT workspace_root FROM projection_projects WHERE project_id=$REG_Q AND deleted_at IS NULL;")" || return 2
+  [ -n "$ws" ] || return 2
+  [ "$(reg_realpath "$ws")" = "$(reg_realpath "$1")" ] || return 1
+}
+
+# reg_db_root_thread <root> <thread id>: for when the CLI cannot answer. Asks T3's database for a
+# thread without a worktree. Returns 0 (one, and <root> may be its project's root), 1 (one, but its
+# project is rooted elsewhere) or 2 (not known to be such a thread). Sets V_PROJECT V_TITLE.
+reg_db_root_thread() {
+  local row wp
+  reg_q "$2"
+  row="$(reg_t3_query "SELECT COALESCE(json_extract(payload_json,'\$.worktreePath'),''), COALESCE(project_id,''),
+      replace(replace(replace(COALESCE(title,''),char(10),' '),char(13),' '),char(31),' ')
+    FROM orchestration_v2_projection_threads WHERE thread_id=$REG_Q AND deleted_at IS NULL LIMIT 1;")" || return 2
+  [ -n "$row" ] || return 2
+  IFS="$REG_US" read -r wp V_PROJECT V_TITLE <<< "$row"
+  [ -z "$wp" ] || return 2
+  reg_project_root "$1" "$V_PROJECT"
+  [ "$?" != 1 ] || return 1
+}
+
 # reg_verify <root> <thread id>: asks T3's CLI about the thread. Sets V_ID V_PROJECT V_TITLE V_ARCHIVED
-# V_SETTLED V_STATUS V_PR. Returns 0 (thread exists and lives in this worktree), 1 (other worktree),
-# 2 (CLI unavailable or failed) or 3 (T3 says the thread no longer exists).
+# V_SETTLED V_STATUS V_PR, and V_ROOT=1 for a thread without a worktree (a root checkout thread).
+# Returns 0 (thread exists and lives in this worktree or project root), 1 (other folder),
+# 2 (CLI unavailable or failed, or the project root is unknown) or 3 (T3 says the thread no longer exists).
 reg_verify() {
   local root="$1" id="$2" cli out errf rc line wp breaker
+  V_ROOT=0
   cli="${GROKBOT_T3_CLI:-${T3CODE_CLI_PATH:-$HOME/.t3/bin/t3}}"
   [ -x "$cli" ] || return 2
   breaker="$STATE/t3cli.fail"
@@ -292,8 +323,30 @@ reg_verify() {
   [ -n "$line" ] || return 2
   IFS="$REG_US" read -r V_ID V_PROJECT V_TITLE wp V_ARCHIVED V_SETTLED V_STATUS V_PR <<< "$line"
   [ "$V_ID" = "$id" ] || return 2
-  [ -n "$wp" ] && [ "$(reg_realpath "$wp")" = "$(reg_realpath "$root")" ] || return 1
+  if [ -z "$wp" ]; then
+    V_ROOT=1
+    reg_project_root "$root" "$V_PROJECT"
+    return
+  fi
+  [ "$(reg_realpath "$wp")" = "$(reg_realpath "$root")" ] || return 1
   return 0
+}
+
+# reg_use_root <root> <id>: names a root checkout thread in this callback only. Other threads share the
+# folder, so the row must not keep any thread (reg_verify or reg_db_root_thread set V_TITLE V_PROJECT).
+reg_use_root() {
+  REG_SNAP_ROOT="$1"; THREAD_ID="$2"; THREAD_SOURCE="env"
+  reg_clean "$V_TITLE" 200 field; THREAD_TITLE="$REG_C"
+  reg_clean "$V_PROJECT" 200; PROJECT_ID="$REG_C"
+  reg_q "$1"
+  reg_run >/dev/null <<SQL || true
+BEGIN;
+UPDATE threads SET thread_id=NULL, thread_source=NULL, title=NULL, project_id=NULL, pr_url=NULL, t3_status=NULL,
+  archived=0, settled=0, removed=0, enriched_at=NULL WHERE worktree=$REG_Q;
+UPDATE threads SET state=$REG_STATE_SQL WHERE worktree=$REG_Q;
+UPDATE threads SET final_since=NULL WHERE worktree=$REG_Q AND state IN ('open','done','worktree_missing');
+COMMIT;
+SQL
 }
 
 # reg_store <root> <id> <source> <verified 0|1> [title project]: writes the thread fields of a row.
@@ -399,6 +452,12 @@ reg__resolve() {
   if [ -n "$env_id" ]; then
     if [ "$env_id" = "$cached" ] && [ "$fresh" = 1 ]; then return 0; fi
     reg_verify "$root" "$env_id"; rc=$?
+    # A root checkout thread, verified or not: its own env id, never weighed against shared ids.
+    if [ "$rc" = 2 ] && [ "$V_ROOT" = 0 ]; then
+      reg_db_root_thread "$root" "$env_id"
+      case $? in 0) V_ROOT=1 ;; 1) rc=1 ;; esac
+    fi
+    if [ "$V_ROOT" = 1 ] && { [ "$rc" = 0 ] || [ "$rc" = 2 ]; }; then reg_use_root "$root" "$env_id"; return 0; fi
     case "$rc" in
       0) reg_store "$root" "$env_id" env 1; return 0 ;;
       2) ;;                 # cannot check: weigh it against the database lookup below
@@ -409,16 +468,23 @@ reg__resolve() {
   if reg_db_lookup "$root"; then
     if [ "$DB_ID" = "$cached" ] && [ "$fresh" = 1 ]; then return 0; fi
     reg_verify "$root" "$DB_ID"; rc=$?
+    [ "$V_ROOT" = 0 ] || rc=1   # only the session's own env id may name a root checkout thread
     case "$rc" in
       0) reg_store "$root" "$DB_ID" t3db 1; return 0 ;;
       2) reg_store "$root" "$DB_ID" t3db 0 "$DB_TITLE" "$DB_PROJECT"; return 0 ;;
     esac
   fi
-  # An unchecked env id is better than nothing.
-  if [ -n "$env_id" ]; then reg_store "$root" "$env_id" env 0; return 0; fi
+  # An unchecked env id is better than nothing. It is stored only for a linked git worktree (.git is a
+  # file): any other folder may be a root checkout that several threads share.
+  if [ -n "$env_id" ]; then
+    if [ -f "$root/.git" ]; then reg_store "$root" "$env_id" env 0
+    else V_TITLE=; V_PROJECT=; reg_use_root "$root" "$env_id"; fi
+    return 0
+  fi
   # 3. Keep what is stored, and re-check it when it has gone stale.
   if [ -n "$cached" ] && [ "$fresh" = 0 ]; then
     reg_verify "$root" "$cached"; rc=$?
+    [ "$V_ROOT" = 0 ] || rc=1   # a root thread id stored while T3 was unreachable: drop it
     case "$rc" in
       0) reg_q "$root"; src="$(reg_run <<< "SELECT COALESCE(thread_source,'') FROM threads WHERE worktree=$REG_Q;")"
          reg_store "$root" "$cached" "$src" 1 ;;
