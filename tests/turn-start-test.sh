@@ -86,6 +86,7 @@ last_status() { jq -r '.status' "$CALLS" | tail -n1; }
 
 # --- 1a. First turn dies; the marker existed at turn start. ---
 new_work t1a
+git init -q --separate-git-dir "$TMP/t1a.gitdir" "$WORK"   # like a thread worktree: .git is a file
 export T3CODE_THREAD_ID=thread-1a
 hook claude-start
 unset T3CODE_THREAD_ID
@@ -107,6 +108,7 @@ sweep; sweep; count 1                   # once per dead turn
 
 # --- 1b. First turn dies; .grokbot did not exist yet at turn start (T3 worktree, env thread id). ---
 new_work t1b nomarker
+git init -q --separate-git-dir "$TMP/t1b.gitdir" "$WORK"
 export T3CODE_THREAD_ID=thread-1b
 hook claude-start '' nowait
 unset T3CODE_THREAD_ID

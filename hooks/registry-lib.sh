@@ -470,8 +470,13 @@ reg__resolve() {
       2) reg_store "$root" "$DB_ID" t3db 0 "$DB_TITLE" "$DB_PROJECT"; return 0 ;;
     esac
   fi
-  # An unchecked env id is better than nothing.
-  if [ -n "$env_id" ]; then reg_store "$root" "$env_id" env 0; return 0; fi
+  # An unchecked env id is better than nothing. It is stored only for a linked git worktree (.git is a
+  # file): any other folder may be a root checkout that several threads share.
+  if [ -n "$env_id" ]; then
+    if [ -f "$root/.git" ]; then reg_store "$root" "$env_id" env 0
+    else V_TITLE=; V_PROJECT=; reg_use_root "$root" "$env_id"; fi
+    return 0
+  fi
   # 3. Keep what is stored, and re-check it when it has gone stale.
   if [ -n "$cached" ] && [ "$fresh" = 0 ]; then
     reg_verify "$root" "$cached"; rc=$?

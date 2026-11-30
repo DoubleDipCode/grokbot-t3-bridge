@@ -314,17 +314,36 @@ hook claude "$R" 'idle root cli down' rootD
 expect "$(last .thread_id)" rootD 'CLI down: root env id kept'
 expect "$(last .thread_title)" 'Root thread D' 'CLI down: database title'
 expect "$(stored)" none 'CLI down: root thread id not stored'
-# CLI down and nothing in the database: stored unchecked, dropped once T3 says it is a root thread.
+# CLI down and nothing in the database: the env id goes out, but another session never gets it.
+approval() { # <worktree> [env thread id]: a Codex permission ping, waits for the callback
+  local before i
+  before=$(wc -l < "$CALLS" | tr -d ' ')
+  jq -n --arg cwd "$1" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}' | env ${2:+T3CODE_THREAD_ID="$2"} bash "$REPO/hooks/notify.sh" codex-permission
+  for ((i=0; i<500; i++)); do [ "$(wc -l < "$CALLS" | tr -d ' ')" -gt "$before" ] && return; sleep 0.02; done
+  fail 'no approval ping'
+}
 hook claude "$R" 'idle root unknowable' rootA
-expect "$(stored)" rootA 'nothing known: stored unchecked'
+expect "$(last .thread_id)" rootA 'nothing known: env id sent'
+expect "$(stored)" none 'nothing known: not stored'
+hook codex "$R" 'idle root still down'
+expect "$(last .thread_id)" '' 'still down: not handed to another session'
+approval "$R"
+expect "$(last .thread_id)" '' 'still down: not in another session approval ping'
+# A linked git worktree belongs to one thread: its unchecked env id is still stored.
+git -C "$W1" -c user.name=t -c user.email=t@test.invalid commit -q --allow-empty -m init
+git -C "$W1" worktree add -q "$TMP/linked" -b linked-br
+LW="$(cd "$TMP/linked" && pwd -P)"
+printf 'test\n' > "$LW/.grokbot"
+hook claude "$LW" 'idle linked unknowable' linkedT
+expect "$(REG "SELECT thread_id FROM threads WHERE worktree='$LW'")" linkedT 'linked worktree: unchecked env id stored'
 rm -f "$FAKE_T3/DOWN" "$GROKBOT_STATE_DIR/t3cli.fail"
+# A root thread id stored for the folder anyway (an older hook) is dropped, not handed on.
+REG_SQL "UPDATE threads SET thread_id='rootA', enriched_at=NULL WHERE worktree='$R'"
 hook codex "$R" 'idle root recheck'
 expect "$(last .thread_id)" '' 'stored root thread id not handed to another session'
 expect "$(stored)" none 'stored root thread id dropped'
 # Approval pings resolve the same way.
-before=$(wc -l < "$CALLS" | tr -d ' ')
-jq -n --arg cwd "$R" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}' | env T3CODE_THREAD_ID=rootB bash "$REPO/hooks/notify.sh" codex-permission
-for ((i=0; i<500; i++)); do [ "$(wc -l < "$CALLS" | tr -d ' ')" -gt "$before" ] && break; sleep 0.02; done
+approval "$R" rootB
 expect "$(last .thread_id)" rootB 'root thread approval ping'
 # Worktree threads are unchanged: stored, and another folder's thread is still rejected.
 hook claude "$W1" 'idle worktree after root' tid1
