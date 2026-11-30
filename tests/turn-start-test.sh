@@ -297,6 +297,7 @@ hook claude 'done PR'
 
 # --- 8a. New names: a pending start is adopted once .t3-callback appears, and a first-turn death pings. ---
 new_work t8a nomarker
+git init -q --separate-git-dir "$TMP/t8a.gitdir" "$WORK"
 export T3CODE_THREAD_ID=thread-8a
 hook claude-start '' nowait
 unset T3CODE_THREAD_ID
