@@ -101,4 +101,29 @@ GROKBOT_STALL_MINUTES=60 sweep; count 6
 sweep; count 7
 jq -e 'select(.status | startswith("stalled 2m idle config file"))' "$CALLS"
 [ ! -e "$TMP/ran" ] || { echo 'FAIL: config file ran code'; exit 1; }
-echo 'PASS: stall age, dedupe, reset, ping clock, active harness, failed check, done, waiting, bot routing, threshold, config file'
+# New names: the sweep measures and reports .t3-status for a .t3-callback marker.
+rm "$GROKBOT_HOOKS_DIR/config" "$WORK/.grokbot" "$WORK/.grokbot-status"
+export GROKBOT_STALL_MINUTES=45
+age_of() { perl -e 'utime time-($ARGV[1]*60), time-($ARGV[1]*60), $ARGV[0]' "$WORK/$1" "$2"; }
+stalled() { # <count> <status prefix> <what>
+  count "$1" && tail -n1 "$CALLS" | jq -e --arg p "$2" '.bot == "one" and (.status | startswith($p))' >/dev/null ||
+    { echo "FAIL: $3: $(tail -n1 "$CALLS")"; exit 1; }
+}
+printf 'one\n' > "$WORK/.t3-callback"
+printf 'in_progress new names\n' > "$WORK/.t3-status"
+age_of .t3-status 44; old_clock; sweep; count 7
+age_of .t3-status 46; old_clock; sweep; stalled 8 'stalled 46m in_progress new names' 'new names stall'
+old_clock; sweep; count 8
+# Both present: only the new file's text and age count.
+printf 'two\n' > "$WORK/.grokbot"
+printf 'in_progress old file\n' > "$WORK/.grokbot-status"
+printf 'in_progress newer\n' > "$WORK/.t3-status"
+age_of .grokbot-status 180; age_of .t3-status 2; old_clock; sweep; count 8   # the new file is fresh
+age_of .grokbot-status 1; age_of .t3-status 50; old_clock; sweep; stalled 9 'stalled 50m in_progress newer' 'both: new file ages'
+# Rewriting only the old file does not start a new stall period.
+printf 'in_progress old again\n' > "$WORK/.grokbot-status"
+age_of .grokbot-status 60; old_clock; sweep; count 9
+# A finished new status is not a stall, whatever the old file says.
+printf 'done PR\n' > "$WORK/.t3-status"
+age_of .t3-status 180; old_clock; sweep; count 9
+echo 'PASS: stall age, dedupe, reset, ping clock, active harness, failed check, done, waiting, bot routing, threshold, config file, new file names'

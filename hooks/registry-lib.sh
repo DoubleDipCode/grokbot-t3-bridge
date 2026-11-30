@@ -444,13 +444,13 @@ registry_load_thread() {
 
 # --- Routing for threads without a marker (delegated sub-threads) -------------------------------------
 # A builder that a bot's thread started with delegate_task runs in its own worktree, which never got
-# a .grokbot marker. T3 records the link: each thread has lineage.parentThreadId. registry_route walks
+# a marker (.t3-callback; see notify.sh). T3 records the link: each thread has lineage.parentThreadId. registry_route walks
 # up that chain to the first ancestor whose worktree has a marker (or whose id the registry knows) and
 # returns that ancestor's bot. Fallback: a thread that was started by an agent over MCP, in a project
 # where exactly one bot has been working, goes to the bot that worked there most recently.
 # Config: GROKBOT_ROUTE_PARENT=0 turns off the lineage route, GROKBOT_ROUTE_PROJECT=0 the project one.
 
-# reg_wt_bot <worktree>: sets WT_BOT and WT_ROUTE (marker|map) from the worktree's .grokbot marker, else
+# reg_wt_bot <worktree>: sets WT_BOT and WT_ROUTE (marker|map) from the worktree's marker file, else
 # from markers.tsv. A bot only counts when it has a webhook file. Returns 1 when there is none.
 reg_wt_bot() {
   local wt="$1" b=

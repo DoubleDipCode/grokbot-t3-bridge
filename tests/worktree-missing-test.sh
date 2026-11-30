@@ -75,8 +75,8 @@ new_wt() {
   local wt="$TMP/wt-$1"
   git -C "$M" worktree add -q -b "$1" "$wt" main
   [ -z "${2:-}" ] || git -C "$wt" commit -q --allow-empty -m "work on $1"
-  printf 'test\n' > "$wt/.grokbot"
-  printf 'done %s' "$1" > "$wt/.grokbot-status"
+  printf 'test\n' > "$wt/${MARKER_NAME:-.grokbot}"
+  printf 'done %s' "$1" > "$wt/${STATUS_NAME:-.grokbot-status}"
   turn "$wt" "${3:-}"
 }
 remove_wt() { git -C "$M" worktree remove --force "$TMP/wt-$1"; }
@@ -262,6 +262,23 @@ sweep
 sweep
 expect_sends 0 'bulk cleanup'
 for i in 1 2 3 4 5 6 7; do dropped "bulk$i" "PR for bulk$i"; done
+
+# --- 9b. The new file names: same rules for removed worktrees and for a removed marker. ---
+export MARKER_NAME=.t3-callback STATUS_NAME=.t3-status
+reset
+new_wt t3merged commit; new_wt t3open commit; new_wt t3kept commit
+jq -s -e 'map(.status) == ["done t3merged","done t3open","done t3kept"] and all(.[]; .bot == "test")' "$CALLS" >/dev/null ||
+  fail "new names: turn ends: $(cat "$CALLS")"
+unset MARKER_NAME STATUS_NAME
+pr t3merged MERGED; pr t3open OPEN; pr t3kept MERGED
+reset
+remove_wt t3merged; remove_wt t3open
+rm "$TMP/wt-t3kept/.t3-callback"
+sweep
+expect_sends 2 'new names'
+dropped t3merged 'PR for t3merged'
+pinged t3open
+pinged t3kept
 
 # --- 10. GROKBOT_SKIP_WORKTREE_MISSING=1 stays a full opt-out: nothing checked, nothing sent. ---
 new_wt optout commit

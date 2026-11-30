@@ -76,7 +76,7 @@ Fields:
 Why these choices:
 
 - **`runtimeMode: "full-access"`** lets the agent run without stopping on permission prompts. A bot cannot answer those prompts, and a thread stuck on one never ends its turn, so it never calls back.
-- **`workspaceStrategy` with `type: "worktree"`** gives each thread its own git worktree and branch, based on `baseRef`. The `.grokbot` marker lives in that worktree, which is how the hook knows which bot to call, and your own checkout is never touched.
+- **`workspaceStrategy` with `type: "worktree"`** gives each thread its own git worktree and branch, based on `baseRef`. The `.t3-callback` marker lives in that worktree, which is how the hook knows which bot to call, and your own checkout is never touched.
 
 ### Reading a thread cheaply
 

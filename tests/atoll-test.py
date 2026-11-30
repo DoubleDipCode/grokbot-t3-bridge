@@ -307,6 +307,15 @@ with tempfile.TemporaryDirectory(prefix='grokbot-atoll-') as temp:
     turn('done folder marker')
     assert atoll_events[0]['issue'] == 'AP-13'
 
+    # .t3-callback names the bot and .t3-status wins; the issue still comes from the .atoll marker.
+    reset()
+    (work / '.t3-callback').write_text('test\n')
+    (work / '.atoll/marker.json').write_text(json.dumps({'agent': 'wrongbot', 'issue': 'AP-14'}))
+    (work / '.grokbot-status').write_text('failed old name\n')
+    turn('done t3 names', status_name='.t3-status')
+    assert atoll_events[0]['alias'] == 'test' and atoll_events[0]['issue'] == 'AP-14', atoll_events[0]
+    assert atoll_events[0]['status'] == 'done t3 names', atoll_events[0]
+
     # The comparison script reads the log and the report.
     seen = [e['event_id'] for e in atoll_events]
     shadow_id = next(line.split('event_id=')[1].split()[0] for line in log.read_text().splitlines() if 'mode=shadow' in line)

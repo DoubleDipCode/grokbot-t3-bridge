@@ -276,4 +276,16 @@ expect "$(last .thread_id)" '' 'partial install: empty thread id'
 expect "$(last '.my_open_threads | length')" 0 'partial install: empty summary'
 [ ! -e "$TMP/partial/threads.sqlite" ] || fail 'partial install created a registry'
 
+# ---- 14. New file names: markers.tsv import and rows read .t3-status, else the old name ----------
+WN="$(mkworktree wn test)"
+mv "$WN/.grokbot" "$WN/.t3-callback"
+printf 'needs_input new names' > "$WN/.t3-status"
+printf 'idle old file' > "$WN/.grokbot-status"
+printf 'failed old name only' > "$W2/.grokbot-status"
+rm -rf "$DBX"* "$GROKBOT_STATE_DIR"
+printf '%s\ttest\n%s\ttest\n' "$WN" "$W2" > "$GROKBOT_HOOKS_DIR/markers.tsv"
+sweep
+expect "$(REG "SELECT bot||'|'||status_word||'|'||status_note FROM threads WHERE worktree='$WN'")" 'test|needs_input|new names' 'row from new names'
+expect "$(REG "SELECT status_word FROM threads WHERE worktree='$W2'")" failed 'row from old name only'
+
 echo 'PASS: thread registry (env id, db lookup, CLI check/mismatch/down/breaker, fail-soft, approval, summary scope/cap, settled/removed/prune, SQL safety, markers.tsv migration, switches, partial install)'

@@ -293,4 +293,47 @@ hook claude-start
 hook claude 'done PR'
 [ "$(row status_word)" = "done" ] && [ -z "$(row started_at)" ] || fail "Stop did not clear the running turn: $(row status_word) '$(row started_at)'"
 
-echo 'PASS: turn start (marker, pending, T3 detection), first-turn death, death after done and waiting, once per dead turn, normal turns, alive-and-quiet approval?, threshold, old registry upgrade'
+# --- 8a. New names: a pending start is adopted once .t3-callback appears, and a first-turn death pings. ---
+new_work t8a nomarker
+export T3CODE_THREAD_ID=thread-8a
+hook claude-start '' nowait
+unset T3CODE_THREAD_ID
+[ -f "$GROKBOT_STATE_DIR/pending/$KEY" ] || fail 'new names: pending start not recorded'
+printf 'one\n' > "$WORK/.t3-callback"
+sweep; count 0
+grep -q "^$WORK	one$" "$GROKBOT_HOOKS_DIR/markers.tsv" || fail 'new names: sweep did not adopt the worktree'
+[ "$(row status_word)" = running ] && [ "$(row thread_id)" = thread-8a ] || fail "new names: adopted row: $(row status_word) $(row thread_id)"
+set_epoch turn_started 50
+sweep; count 1
+[ "$(last_status)" = "stalled 50m turn_died no_status" ] || fail "new names: status: $(last_status)"
+
+# --- 8b. Both status files: a dead turn's quiet time and text come from .t3-status. ---
+new_work t8b nomarker
+printf 'one\n' > "$WORK/.t3-callback"
+printf 'done new' > "$WORK/.t3-status"
+printf 'done old' > "$WORK/.grokbot-status"
+hook claude; count 1
+[ "$(last_status)" = 'done new' ] || fail "both: turn end status: $(last_status)"
+hook claude-start
+[ -f "$GROKBOT_STATE_DIR/$KEY.turn_started" ] || fail 'new marker: turn_started not written'
+age_file "$WORK/.grokbot-status" 180; age_file "$WORK/.t3-status" 5; set_epoch turn_ended 100; set_epoch turn_started 60
+sweep; count 1                                           # the new file is fresh
+age_file "$WORK/.grokbot-status" 1; age_file "$WORK/.t3-status" 46
+sweep; count 2                                           # the old file is fresh and ignored
+[ "$(last_status)" = "stalled 46m turn_died done new" ] || fail "both: dead turn status: $(last_status)"
+
+# --- 8c. While a turn runs, only a rewrite of the status file that is read replaces `running`. ---
+new_work t8c nomarker
+printf 'one\n' > "$WORK/.t3-callback"
+printf 'done PR' > "$WORK/.t3-status"
+hook claude; count 1
+hook claude-start
+sleep 0.1
+printf 'milestone old file' > "$WORK/.grokbot-status"
+sweep
+[ "$(row status_word)" = running ] || fail "old file replaced running: $(row status_word)"
+printf 'milestone new file' > "$WORK/.t3-status"
+sweep
+[ "$(row status_word)" = milestone ] || fail "new status file not applied: $(row status_word)"
+
+echo 'PASS: turn start (marker, pending, T3 detection), first-turn death, death after done and waiting, once per dead turn, normal turns, alive-and-quiet approval?, threshold, old registry upgrade, new file names'
