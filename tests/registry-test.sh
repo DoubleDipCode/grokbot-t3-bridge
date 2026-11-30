@@ -314,6 +314,9 @@ hook claude "$R" 'idle root cli down' rootD
 expect "$(last .thread_id)" rootD 'CLI down: root env id kept'
 expect "$(last .thread_title)" 'Root thread D' 'CLI down: database title'
 expect "$(stored)" none 'CLI down: root thread id not stored'
+sqlite3 "$GROKBOT_T3_DB" "INSERT INTO orchestration_v2_projection_threads VALUES('rootDX','proj-other','Elsewhere','2026-11-05T10:00:00Z',NULL,NULL,json_object('worktreePath',NULL));"
+hook claude "$R" 'idle root cli down wrong project' rootDX
+expect "$(last .thread_id)" '' 'CLI down: root thread of another project rejected'
 # CLI down and nothing in the database: the env id goes out, but another session never gets it.
 approval() { # <worktree> [env thread id]: a Codex permission ping, waits for the callback
   local before i

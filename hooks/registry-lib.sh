@@ -274,19 +274,20 @@ reg_project_root() {
   [ "$(reg_realpath "$ws")" = "$(reg_realpath "$1")" ] || return 1
 }
 
-# reg_db_root_thread <root> <thread id>: for when the CLI cannot answer. 0 when T3's database says the
-# thread has no worktree and <root> is not another folder than its project's. Sets V_PROJECT V_TITLE.
+# reg_db_root_thread <root> <thread id>: for when the CLI cannot answer. Asks T3's database for a
+# thread without a worktree. Returns 0 (one, and <root> may be its project's root), 1 (one, but its
+# project is rooted elsewhere) or 2 (not known to be such a thread). Sets V_PROJECT V_TITLE.
 reg_db_root_thread() {
   local row wp
   reg_q "$2"
   row="$(reg_t3_query "SELECT COALESCE(json_extract(payload_json,'\$.worktreePath'),''), COALESCE(project_id,''),
       replace(replace(replace(COALESCE(title,''),char(10),' '),char(13),' '),char(31),' ')
-    FROM orchestration_v2_projection_threads WHERE thread_id=$REG_Q AND deleted_at IS NULL LIMIT 1;")" || return 1
-  [ -n "$row" ] || return 1
+    FROM orchestration_v2_projection_threads WHERE thread_id=$REG_Q AND deleted_at IS NULL LIMIT 1;")" || return 2
+  [ -n "$row" ] || return 2
   IFS="$REG_US" read -r wp V_PROJECT V_TITLE <<< "$row"
-  [ -z "$wp" ] || return 1
+  [ -z "$wp" ] || return 2
   reg_project_root "$1" "$V_PROJECT"
-  [ "$?" != 1 ]
+  [ "$?" != 1 ] || return 1
 }
 
 # reg_verify <root> <thread id>: asks T3's CLI about the thread. Sets V_ID V_PROJECT V_TITLE V_ARCHIVED
@@ -452,7 +453,10 @@ reg__resolve() {
     if [ "$env_id" = "$cached" ] && [ "$fresh" = 1 ]; then return 0; fi
     reg_verify "$root" "$env_id"; rc=$?
     # A root checkout thread, verified or not: its own env id, never weighed against shared ids.
-    if [ "$rc" = 2 ] && [ "$V_ROOT" = 0 ] && reg_db_root_thread "$root" "$env_id"; then V_ROOT=1; fi
+    if [ "$rc" = 2 ] && [ "$V_ROOT" = 0 ]; then
+      reg_db_root_thread "$root" "$env_id"
+      case $? in 0) V_ROOT=1 ;; 1) rc=1 ;; esac
+    fi
     if [ "$V_ROOT" = 1 ] && { [ "$rc" = 0 ] || [ "$rc" = 2 ]; }; then reg_use_root "$root" "$env_id"; return 0; fi
     case "$rc" in
       0) reg_store "$root" "$env_id" env 1; return 0 ;;
