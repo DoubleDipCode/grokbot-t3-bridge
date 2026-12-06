@@ -1,0 +1,12 @@
+name = "resend-tidey-bridge"
+main = "src/index.js"
+compatibility_date = "2026-11-06"
+
+# Matches the deployed Worker: served on workers.dev, no custom route.
+workers_dev = true
+preview_urls = true
+
+# Secrets (not stored here). Set with: wrangler secret put <NAME> --name resend-tidey-bridge < file
+#   RESEND_WEBHOOK_SECRET
+#   OPENBOT_WEBHOOK_URL
+#   OPENBOT_WEBHOOK_SECRET
