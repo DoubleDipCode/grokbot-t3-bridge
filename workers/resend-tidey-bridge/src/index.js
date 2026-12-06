@@ -70,13 +70,14 @@ export default {
         body: forwardBody,
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       });
-    } catch (err) {
-      return json({ ok: false, upstreamError: String(err?.message || err).slice(0, 200) }, 502);
+    } catch {
+      // Fixed code only: exception text can contain the private upstream URL.
+      return json({ ok: false, error: "upstream_unreachable" }, 502);
     }
 
     if (!upstream.ok) {
-      const text = await upstream.text().catch(() => "");
-      return json({ ok: false, upstreamStatus: upstream.status, upstreamBody: text.slice(0, 500) }, 502);
+      // Status only: never echo the upstream body or URL back to the caller.
+      return json({ ok: false, error: "upstream_error", upstreamStatus: upstream.status }, 502);
     }
 
     return json({ ok: true, forwarded: ALLOWED_TYPE, upstreamStatus: upstream.status });

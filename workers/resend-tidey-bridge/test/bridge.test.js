@@ -109,6 +109,25 @@ test("buildForwardBody falls back to core fields when metadata alone is too big"
   assert.equal(JSON.parse(body).data.data.subject, "Core");
 });
 
+test("buildForwardBody stays under the byte budget with multibyte core fields", () => {
+  const cjk = "漢".repeat(8000);
+  const emoji = "😀".repeat(8000);
+  const event = {
+    type: "inbox.email.received",
+    data: {
+      email_id: "e1",
+      from: cjk,
+      to: [cjk, emoji, ...Array.from({ length: 100 }, () => cjk)],
+      subject: emoji,
+      html: cjk,
+      text: emoji,
+    },
+  };
+  const body = buildForwardBody(event);
+  assert.ok(new TextEncoder().encode(body).length <= MAX_BODY_BYTES);
+  assert.equal(JSON.parse(body).data.data.email_id, "e1");
+});
+
 // --- Worker handler end to end, with a mocked upstream fetch ---
 
 function makeEnv() {
@@ -205,13 +224,31 @@ test("worker acks but does not forward other event types", async () => {
   );
 });
 
-test("worker returns 502 when OpenBot answers non-2xx", async () => {
+test("worker returns 502 when OpenBot answers non-2xx, without leaking upstream body or URL", async () => {
   await withMockFetch(
-    () => new Response("nope", { status: 401 }),
+    () => new Response("secret-diagnostic https://openbot.example.test/hooks/abc", { status: 401 }),
     async () => {
       const res = await worker.fetch(svixRequest(EVENT), makeEnv());
       assert.equal(res.status, 502);
-      assert.equal((await res.json()).upstreamStatus, 401);
+      const text = await res.text();
+      assert.equal(JSON.parse(text).upstreamStatus, 401);
+      assert.ok(!text.includes("secret-diagnostic"));
+      assert.ok(!text.includes("openbot.example.test"));
+    }
+  );
+});
+
+test("worker returns a fixed 502 when the upstream fetch throws, without leaking the URL", async () => {
+  await withMockFetch(
+    () => {
+      throw new Error("connect failed to https://openbot.example.test/hooks/abc");
+    },
+    async () => {
+      const res = await worker.fetch(svixRequest(EVENT), makeEnv());
+      assert.equal(res.status, 502);
+      const text = await res.text();
+      assert.deepEqual(JSON.parse(text), { ok: false, error: "upstream_unreachable" });
+      assert.ok(!text.includes("openbot.example.test"));
     }
   );
 });

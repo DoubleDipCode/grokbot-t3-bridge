@@ -120,11 +120,6 @@ export function trimEventForForward(event) {
   return trimValue(copy);
 }
 
-/** Keep at most 20 entries of an address list in the last-resort fallback. */
-function capList(v) {
-  return Array.isArray(v) ? v.slice(0, 20) : v;
-}
-
 export function buildForwardBody(event, now = new Date()) {
   const wrap = (data) =>
     JSON.stringify({ type: FORWARD_TYPE, occurredAt: now.toISOString(), data });
@@ -139,23 +134,37 @@ export function buildForwardBody(event, now = new Date()) {
       body = wrap(data);
     }
   }
-  if (byteLength(body) > MAX_BODY_BYTES) {
-    const d = event?.data || {};
+  // Last resort: core fields only, with per-string caps shrunk until the UTF-8 byte size fits.
+  // The final cap is small enough that 20 four-byte-per-char addresses plus the other fields
+  // always stay far below MAX_BODY_BYTES.
+  const d = event?.data || {};
+  for (const cap of [2000, 500, 100, 20]) {
+    if (byteLength(body) <= MAX_BODY_BYTES) break;
     data = {
       type: event?.type,
       created_at: event?.created_at,
       data: {
-        email_id: d.email_id ?? d.id ?? null,
-        inbox_id: d.inbox_id ?? null,
-        thread_id: d.thread_id ?? null,
-        from: capList(trimValue(d.from ?? null)),
-        to: capList(trimValue(d.to ?? null)),
-        subject: trimValue(d.subject ?? null),
-        created_at: d.created_at ?? null,
+        email_id: cut(d.email_id ?? d.id ?? null, cap),
+        inbox_id: cut(d.inbox_id ?? null, cap),
+        thread_id: cut(d.thread_id ?? null, cap),
+        from: cut(d.from ?? null, cap),
+        to: cut(d.to ?? null, cap),
+        subject: cut(d.subject ?? null, cap),
+        created_at: cut(d.created_at ?? null, cap),
         truncated: true,
       },
     };
     body = wrap(data);
   }
   return body;
+}
+
+/** Cap every string at `cap` chars and every array at 20 entries, recursively. */
+function cut(v, cap) {
+  if (typeof v === "string") return v.length > cap ? v.slice(0, cap) : v;
+  if (Array.isArray(v)) return v.slice(0, 20).map((x) => cut(x, cap));
+  if (v && typeof v === "object") {
+    return Object.fromEntries(Object.entries(v).slice(0, 20).map(([k, x]) => [k, cut(x, cap)]));
+  }
+  return v;
 }
