@@ -1,0 +1,273 @@
+#!/bin/bash
+# shellcheck disable=SC2015,SC2016 # the A && B || fail lines are checks, not if/else; single quotes keep $ literal
+# The sweep over T3 runs that failed without any hook firing (sweep_runs): baseline, routing, once per
+# run, dedupe against the Stop hook, retries, switches. Uses a fake T3 database in a temporary directory
+# and a stub curl. Never touches the real T3, ~/.grokbot-hooks or any harness config.
+set -euo pipefail
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+unset T3CODE_THREAD_ID T3CODE_CLI_PATH T3CODE_HOME GROKBOT_REGISTRY GROKBOT_RUN_FAILURES GROKBOT_APPROVAL_MINUTES GROKBOT_T3_DB_LOOKUP
+export HOME="$TMP/home" GROKBOT_HOOKS_DIR="$TMP/hooks" GROKBOT_STATE_DIR="$TMP/state" CALLS="$TMP/calls" FAKE="$TMP/fake"
+export GROKBOT_T3_CLI=/nonexistent GROKBOT_T3_DB="$TMP/t3.sqlite"
+mkdir -p "$HOME" "$GROKBOT_HOOKS_DIR" "$TMP/bin" "$FAKE"
+cp "$REPO/hooks/registry-lib.sh" "$GROKBOT_HOOKS_DIR/"
+LOGF="$GROKBOT_HOOKS_DIR/notify.log"
+touch "$LOGF" "$CALLS"
+fail() { echo "FAIL: $*" >&2; tail -n 8 "$LOGF" >&2; exit 1; }
+
+cat > "$TMP/bin/curl" <<'STUB'
+#!/bin/bash
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --data ]; then
+    [ ! -f "$FAKE/CURL_FAIL" ] || { printf 500; exit 0; }
+    printf '%s\n' "$2" | jq -c . >> "$CALLS"; break
+  fi
+  shift
+done
+printf 200
+STUB
+cat > "$TMP/bin/pgrep" <<'STUB'
+#!/bin/bash
+exit 1
+STUB
+chmod +x "$TMP/bin/curl" "$TMP/bin/pgrep"
+export PATH="$TMP/bin:$PATH"
+for b in grokky other; do printf 'GROKBOT_WEBHOOK_URL=http://test.invalid\n' > "$GROKBOT_HOOKS_DIR/$b.env"; done
+
+sqlite3 "$GROKBOT_T3_DB" "
+CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INT, provider TEXT, provider_thread_id TEXT, status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT, provider_instance_id TEXT);
+CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, node_id TEXT, provider_thread_id TEXT, provider_turn_id TEXT, parent_item_id TEXT, ordinal INT, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT, inline_work_output INT);
+CREATE TABLE orchestration_v2_projection_runtime_requests(runtime_request_id TEXT PRIMARY KEY, thread_id TEXT, kind TEXT, status TEXT, created_at TEXT, resolved_at TEXT);"
+
+sq() { printf "'%s'" "${1//\'/\'\'}"; }
+# db_thread <id> <worktree> [archived] [deleted]
+db_thread() {
+  sqlite3 "$GROKBOT_T3_DB" "INSERT INTO orchestration_v2_projection_threads VALUES($(sq "$1"),'proj-1',$(sq "Thread $1"),'2026-12-07T10:00:00Z',
+    $([ -n "${3:-}" ] && echo "'2026-12-07T00:00:00Z'" || echo NULL),$([ -n "${4:-}" ] && echo "'2026-12-07T00:00:00Z'" || echo NULL),
+    json_object('worktreePath',$(sq "$2")));"
+}
+# db_run <id> <thread> <status> <started minutes ago or -> <completed minutes ago> [provider instance]
+db_run() {
+  local started='null' pi="${6:-antigravity}"
+  [ "$4" = - ] || started="strftime('%Y-%m-%dT%H:%M:%fZ','now','-$4 minutes')"
+  sqlite3 "$GROKBOT_T3_DB" "INSERT INTO orchestration_v2_projection_runs VALUES($(sq "$1"),$(sq "$2"),1,'antigravity',NULL,$(sq "$3"),
+    strftime('%Y-%m-%dT%H:%M:%fZ','now','-$(( $5 + 1 )) minutes'),strftime('%Y-%m-%dT%H:%M:%fZ','now','-$5 minutes'),
+    json_object('startedAt',$started,'providerInstanceId',$(sq "$pi")),$(sq "$pi"));"
+}
+# db_error <run> <item id suffix> <message>: an error item of a run (the open-failure signal when the suffix says so)
+db_error() {
+  sqlite3 "$GROKBOT_T3_DB" "INSERT INTO orchestration_v2_projection_turn_items VALUES($(sq "$1:$2"),'x',$(sq "$1"),NULL,NULL,NULL,NULL,1,'error','completed','2026-12-07T10:00:00Z',
+    json_object('title','Provider session failed to open','failure',json_object('class','provider_error','message',$(sq "$3"),'code',NULL)),0);"
+}
+# db_brief <thread> <text>: the thread's first user message
+db_brief() {
+  sqlite3 "$GROKBOT_T3_DB" "INSERT INTO orchestration_v2_projection_turn_items VALUES($(sq "brief-$1"),$(sq "$1"),NULL,NULL,NULL,NULL,NULL,1,'user_message','completed','2026-12-07T09:00:00Z',
+    json_object('text',$(sq "$2")),0);"
+}
+mkwt() { mkdir -p "$TMP/$1"; git -C "$TMP/$1" init -q -b "br-$1"; (cd "$TMP/$1" && pwd -P); }
+sweep() { bash "$REPO/hooks/notify.sh" --sweep; }
+count() { [ "$(wc -l < "$CALLS" | tr -d ' ')" = "$1" ] || fail "expected $1 sends, got $(wc -l < "$CALLS" | tr -d ' '): $(cat "$CALLS")"; }
+last() { tail -n 1 "$CALLS" | jq -r "$1"; }
+rstate() { cat "$GROKBOT_STATE_DIR/runs/$(printf '%s' "$1" | shasum -a 256 | awk '{print $1}')" 2>/dev/null || echo none; }
+wkey() { printf '%s' "$1" | shasum -a 256 | awk '{print $1}'; }
+
+BRIEF="You are on the review task. First step: \`printf 'grokky\\n' > .t3-callback && printf '%s\\n' .t3-callback .t3-status >> \"\$(git rev-parse --git-common-dir)/info/exclude\"\`"
+SIGNAL='signal:provider-session-open-failure'
+MSG='Failed to open antigravity provider session provider-session:abc: not signed in'
+
+W1="$(mkwt w1)"; W2="$(mkwt w2)"; W3="$(mkwt w3)"; W4="$(mkwt w4)"; W5="$(mkwt w5)"; W6="$(mkwt w6)"; W7="$(mkwt w7)"
+printf 'other\n' > "$W2/.t3-callback"; printf 'grokky\n' > "$W3/.t3-callback"; printf 'grokky\n' > "$W4/.t3-callback"
+
+# --- 0. T3's database cannot be read: no baseline is made, so the first real sweep still has one. ---
+GROKBOT_T3_DB="$TMP/missing.sqlite" sweep
+[ ! -e "$GROKBOT_STATE_DIR/runs" ] || fail 'baseline made without a readable database'
+
+# --- 1. Baseline: what already failed is recorded, never sent. ---
+db_thread tA "$TMP/gone-a"; db_brief tA "$BRIEF"
+db_run run-old tA failed - 60                              # failed an hour ago
+db_run run-ancient tA failed - 3000                        # more than 48 hours: not even listed
+db_run run-fine tA completed 10 5
+sweep
+count 0
+grep -q 'sweep runs baseline n=1$' "$LOGF" || fail "baseline not logged: $(grep baseline "$LOGF")"
+[ "$(rstate run-old)" = baseline ] && [ "$(rstate run-ancient)" = none ] || fail 'baseline state'
+sweep; count 0
+
+# --- 2. A session that never opened, in a worktree with no marker yet: the brief names the bot. ---
+db_thread t1 "$W1"; db_brief t1 "$BRIEF"
+db_run run-1 t1 failed - 2
+db_error run-1 "$SIGNAL" "$MSG"
+sweep
+count 1
+[ "$(last .bot)" = grokky ] && [ "$(last .harness)" = t3-run ] && [ "$(last .route)" = brief ] || fail "payload: $(tail -n1 "$CALLS")"
+[ "$(last .status)" = "failed open_failed antigravity: $MSG" ] || fail "status: $(last .status)"
+[ "$(last .thread_id)" = t1 ] && [ "$(last .thread_title)" = 'Thread t1' ] && [ "$(last .thread_source)" = t3db ] && [ "$(last .project_id)" = proj-1 ] || fail "thread fields: $(tail -n1 "$CALLS")"
+[ "$(last .worktree)" = "$W1" ] && [ "$(last .branch)" = br-w1 ] && [ "$(last .last_message)" = '' ] || fail "worktree fields: $(tail -n1 "$CALLS")"
+[ "$(rstate run-1)" = sent ] || fail "state: $(rstate run-1)"
+# No status file, no dedupe cache, no stall marker: this is not a turn end.
+[ ! -e "$W1/.t3-status" ] && [ ! -e "$W1/.grokbot-status" ] || fail 'status file written'
+[ -z "$(find "$GROKBOT_STATE_DIR" -maxdepth 1 \( -name "$(wkey "$W1")*" -o -name '*.stalled' \) -print)" ] || fail "state written for the worktree: $(ls "$GROKBOT_STATE_DIR")"
+sweep; sweep
+count 1                                                    # once per run
+
+# --- 3. A marked worktree routes by its marker. ---
+db_thread t2 "$W2"; db_brief t2 "$BRIEF"
+db_run run-2 t2 failed - 2
+db_error run-2 "$SIGNAL" "$MSG"
+sweep
+count 2
+[ "$(last .bot)" = other ] && [ "$(last .route)" = marker ] && [ "$(last .thread_id)" = t2 ] || fail "marker route: $(tail -n1 "$CALLS")"
+
+# --- 4. A run that started: covered when the Stop hook already reported the turn, else run_failed. ---
+mkdir -p "$GROKBOT_STATE_DIR"
+db_thread t3 "$W3"
+db_run run-3 t3 failed 30 5                                # started 30 minutes ago
+db_error run-3 'error:1' 'Model quota exceeded'
+printf '%s\n' "$(( ($(date +%s) - 10 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$W3").turn_ended"   # Stop at minute -10
+db_thread t4 "$W4"
+db_run run-4 t4 failed 30 5
+db_error run-4 'error:1' 'Model quota exceeded'
+printf '%s\n' "$(( ($(date +%s) - 40 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$W4").turn_ended"   # an older turn's Stop
+sweep
+count 3
+[ "$(rstate run-3)" = covered ] || fail "covered state: $(rstate run-3)"
+[ "$(last .thread_id)" = t4 ] && [ "$(last .status)" = 'failed run_failed antigravity: Model quota exceeded' ] || fail "run_failed: $(tail -n1 "$CALLS")"
+[ "$(last .bot)" = grokky ] && [ "$(last .route)" = marker ] || fail "run_failed route: $(tail -n1 "$CALLS")"
+sweep; count 3
+
+# --- 5. Nobody to tell: logged, final. ---
+db_thread t5 "$W5"; db_brief t5 'Please fix the build.'
+db_run run-5 t5 failed - 2
+db_error run-5 "$SIGNAL" "$MSG"
+sweep
+count 3
+grep -q 'sweep no-route run thread=t5' "$LOGF" || fail 'no-route not logged'
+[ "$(rstate run-5)" = noroute ] || fail "noroute state: $(rstate run-5)"
+sweep; count 3
+# A bot named in the brief that has no webhook file here: final too, nothing sent.
+db_thread t5b "$W5"; db_brief t5b "x printf 'ghostbot\\n' > .t3-callback"
+db_run run-5b t5b failed - 2
+sweep
+count 3
+[ "$(rstate run-5b)" = nowebhook ] || fail "nowebhook state: $(rstate run-5b)"
+
+# --- 6. markers.tsv, then the registry's row, then a {"agent":..} brief. ---
+printf '%s\tother\n' "$W6" > "$GROKBOT_HOOKS_DIR/markers.tsv"
+db_thread t6 "$W6"
+db_run run-6 t6 failed - 2
+db_error run-6 "$SIGNAL" "$MSG"
+sweep
+# (the same sweep also tells the bot that w6 has no marker: that ping is not what is checked here)
+[ "$(jq -c 'select(.harness == "t3-run")' "$CALLS" | wc -l | tr -d ' ')" = 4 ] || fail "map route count: $(jq -r .harness "$CALLS" | tr '\n' ' ')"
+jq -e 'select(.harness == "t3-run" and .thread_id == "t6" and .bot == "other" and .route == "map")' "$CALLS" >/dev/null || fail "map route: $(tail -n1 "$CALLS")"
+: > "$GROKBOT_HOOKS_DIR/markers.tsv"
+# Registry: a Stop in W7 makes the row (the thread is found by worktree path), then marker and map entry go.
+printf 'grokky\n' > "$W7/.t3-callback"
+db_thread t7 "$W7"
+jq -n --arg cwd "$W7" '{cwd:$cwd,session_id:"s7",last_assistant_message:"x"}' | bash "$REPO/hooks/notify.sh" claude
+for ((i=0; i<500; i++)); do [ "$(sqlite3 "$GROKBOT_HOOKS_DIR/threads.sqlite" "SELECT thread_id FROM threads WHERE worktree='$W7'" 2>/dev/null)" = t7 ] && break; sleep 0.02; done
+[ "$(sqlite3 "$GROKBOT_HOOKS_DIR/threads.sqlite" "SELECT bot FROM threads WHERE worktree='$W7'")" = grokky ] || fail 'registry row for w7 missing'
+sleep 0.3
+rm "$W7/.t3-callback"
+grep -v "^$W7	" "$GROKBOT_HOOKS_DIR/markers.tsv" > "$TMP/m" || true; cp "$TMP/m" "$GROKBOT_HOOKS_DIR/markers.tsv"
+: > "$CALLS"
+db_run run-7 t7 failed - 2
+db_error run-7 "$SIGNAL" "$MSG"
+sweep
+count 1
+[ "$(last .bot)" = grokky ] && [ "$(last .route)" = registry ] || fail "registry route: $(tail -n1 "$CALLS")"
+# A brief with the JSON marker form.
+: > "$CALLS"
+db_thread t8 "$TMP/gone-8"; db_brief t8 'Setup: printf '"'"'{"agent":"other"}\n'"'"' > "$marker"'
+db_run run-8 t8 failed - 2
+db_error run-8 "$SIGNAL" "$MSG"
+sweep
+count 1
+[ "$(last .bot)" = other ] && [ "$(last .route)" = brief ] || fail "json brief: $(tail -n1 "$CALLS")"
+
+# --- 7. A failed send is retried by later sweeps, three attempts at most. ---
+: > "$CALLS"
+db_thread t9 "$TMP/gone-9"; db_brief t9 "$BRIEF"
+db_run run-9 t9 failed - 2
+db_error run-9 "$SIGNAL" "$MSG"
+touch "$FAKE/CURL_FAIL"
+sweep; sweep; sweep; sweep
+rm -f "$FAKE/CURL_FAIL"
+sweep
+count 0
+[ "$(cat "$GROKBOT_STATE_DIR/runs/$(printf '%s' run-9 | shasum -a 256 | awk '{print $1}').tries")" = 3 ] || fail 'attempt count'
+db_thread t10 "$TMP/gone-10"; db_brief t10 "$BRIEF"
+db_run run-10 t10 failed - 2
+db_error run-10 "$SIGNAL" "$MSG"
+touch "$FAKE/CURL_FAIL"; sweep; rm -f "$FAKE/CURL_FAIL"
+sweep
+count 1
+[ "$(last .thread_id)" = t10 ] || fail "retry: $(tail -n1 "$CALLS")"
+
+# --- 8. Switches: GROKBOT_RUN_FAILURES=0 and GROKBOT_T3_DB_LOOKUP=0 turn it off; nothing is lost meanwhile. ---
+: > "$CALLS"
+db_thread t11 "$TMP/gone-11"; db_brief t11 "$BRIEF"
+db_run run-11 t11 failed - 2
+db_error run-11 "$SIGNAL" "$MSG"
+GROKBOT_RUN_FAILURES=0 sweep
+GROKBOT_T3_DB_LOOKUP=0 sweep
+GROKBOT_REGISTRY=0 sweep
+count 0
+printf 'GROKBOT_RUN_FAILURES=0\n' > "$GROKBOT_HOOKS_DIR/config"
+cp "$REPO/hooks/config-lib.sh" "$GROKBOT_HOOKS_DIR/"
+sweep
+count 0                                                    # the config file switches it off too
+rm -f "$GROKBOT_HOOKS_DIR/config"
+sweep
+count 1
+[ "$(last .thread_id)" = t11 ] || fail "after switches: $(tail -n1 "$CALLS")"
+
+# --- 9. Archived, deleted and old: not reported. An open turn is marked, so turn_died stays quiet. ---
+: > "$CALLS"
+db_thread t12 "$TMP/gone-12" 1; db_brief t12 "$BRIEF"; db_run run-12 t12 failed - 2
+db_thread t13 "$TMP/gone-13" '' 1; db_brief t13 "$BRIEF"; db_run run-13 t13 failed - 2
+sweep
+count 0
+W9="$(mkwt w9)"; printf 'grokky\n' > "$W9/.t3-callback"
+db_thread t14 "$W9"
+db_run run-14 t14 failed - 2
+db_error run-14 "$SIGNAL" "$MSG"
+printf '%s\n' "$(( ($(date +%s) - 50 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$W9").turn_started"
+sweep
+count 1
+[ "$(last .thread_id)" = t14 ] || fail "open turn: $(tail -n1 "$CALLS")"
+[ "$(cat "$GROKBOT_STATE_DIR/$(wkey "$W9").turndead")" = "$(cat "$GROKBOT_STATE_DIR/$(wkey "$W9").turn_started")" ] || fail 'turndead not written for the open turn'
+perl -e 'utime time - 7200, time - 7200, @ARGV' "$W9/.t3-callback"
+sweep
+count 1                                                    # the dead-turn sweep stays quiet about that turn
+
+# --- 10. At most 5 per run; the rest follow on later sweeps. ---
+: > "$CALLS"
+for i in $(seq 1 8); do
+  db_thread "m$i" "$TMP/gone-m$i"; db_brief "m$i" "$BRIEF"
+  db_run "run-m$i" "m$i" failed - 2
+  db_error "run-m$i" "$SIGNAL" "$MSG"
+done
+sweep; count 5
+sweep; count 8
+sweep; count 8
+
+# --- 11. Without registry-lib.sh nothing breaks and nothing is sent. ---
+: > "$CALLS"
+mv "$GROKBOT_HOOKS_DIR/registry-lib.sh" "$GROKBOT_HOOKS_DIR/registry-lib.sh.off"
+db_thread t15 "$TMP/gone-15"; db_brief t15 "$BRIEF"; db_run run-15 t15 failed - 2
+sweep
+count 0
+mv "$GROKBOT_HOOKS_DIR/registry-lib.sh.off" "$GROKBOT_HOOKS_DIR/registry-lib.sh"
+
+# --- 12. A new Antigravity profile without hooks is logged once. ---
+export T3CODE_HOME="$TMP/t3"
+mkdir -p "$T3CODE_HOME/userdata/providers/antigravity/aaa/config" "$T3CODE_HOME/userdata/providers/antigravity/bbb/config"
+printf '{"grokbot-t3-bridge":{"Stop":[{"type":"command","command":"/h/.grokbot-hooks/notify.sh antigravity"}]}}\n' > "$T3CODE_HOME/userdata/providers/antigravity/bbb/config/hooks.json"
+sweep; sweep
+[ "$(grep -c "antigravity-hooks-missing $T3CODE_HOME/userdata/providers/antigravity/aaa$" "$LOGF")" = 1 ] || fail 'missing hooks not logged exactly once'
+! grep -q "antigravity-hooks-missing .*/bbb" "$LOGF" || fail 'profile with hooks reported'
+
+echo "PASS: failed T3 runs (baseline, open_failed/run_failed, routing by marker/map/registry/brief, once per run, covered by Stop, retries, switches, limits, turndead, missing profile hooks)"

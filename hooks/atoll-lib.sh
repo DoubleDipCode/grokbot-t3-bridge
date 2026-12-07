@@ -119,7 +119,7 @@ atoll_event() {
   fi
   case "$thread" in *[[:space:]]*) return 1 ;; esac
   case "$HARNESS" in
-    sweep) kind=sweep ;;
+    sweep|t3-run) kind=sweep ;;
     claude-notify|codex-permission) kind=approval ;;
     *) kind=turn_ended ;;
   esac

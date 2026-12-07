@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install the Grok Bot turn-start, turn-end and approval-prompt hooks for Codex and Claude Code.
+# Install the Grok Bot turn-start, turn-end and approval-prompt hooks for Codex, Claude Code and Antigravity.
 # Safe to run more than once: it only adds an entry if the event does not already run notify.sh,
 # and backs up a config file (<file>.bak-grokbot-<timestamp>) only when it is about to change it.
 set -euo pipefail
@@ -96,6 +96,50 @@ for dir in ${CLAUDE_DIRS[@]+"${CLAUDE_DIRS[@]}"}; do
 done
 [ "${#CLAUDE_DIRS[@]}" -gt 0 ] || echo "  no Claude config dir found (run install.sh again after installing Claude Code)"
 
+# 4. Antigravity (agy): <gemini dir>/config/hooks.json, a JSON object keyed by hook name. One entry,
+#    grokbot-t3-bridge, with PreInvocation (turn start; notify.sh ignores all but the first model call of a
+#    turn) and Stop (turn end). Never PreToolUse: a PreToolUse hook that prints {} denies the tool call.
+#    Gemini dirs: ~/.gemini if it exists, and every T3 Code Antigravity profile dir
+#    (${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/). T3 gives each profile its own hooks.json
+#    and never links ~/.gemini's into it, so a profile created later needs install.sh again.
+#    GROKBOT_ANTIGRAVITY_DIRS (colon separated) replaces that list; GROKBOT_EXTRA_ANTIGRAVITY_DIRS adds to it.
+#    Both can also be set in $DEST/config.
+add_agy_hook() {
+  local file="$1" tmp created=
+  if [ ! -f "$file" ]; then
+    mkdir -p "$(dirname "$file")" && echo '{}' > "$file" || { echo "  warning: cannot create $file, skipping it" >&2; return; }
+    created=1
+    echo "  Created $file"
+  fi
+  if ! jq -e 'type == "object"' "$file" >/dev/null 2>&1; then
+    echo "  warning: $file is not a JSON object, skipping it (fix it and run install.sh again)" >&2
+    return
+  fi
+  if jq -e '[.. | objects | .command? | strings | select(contains("grokbot-hooks/notify.sh antigravity"))] | length > 0' "$file" >/dev/null; then
+    echo "  Antigravity hooks already present in $file, leaving them alone"
+    return
+  fi
+  [ -n "$created" ] || backup "$file"
+  tmp="$(mktemp)"
+  jq --arg start "$NOTIFY antigravity-start" --arg stop "$NOTIFY antigravity" \
+    '.["grokbot-t3-bridge"] = {
+       PreInvocation: [{type:"command",command:$start,timeout:10}],
+       Stop: [{type:"command",command:$stop,timeout:15}]
+     }' "$file" > "$tmp"
+  cat "$tmp" > "$file"   # keep the original file's permissions
+  rm -f "$tmp"
+  echo "  Added Antigravity hooks to $file"
+}
+echo "Antigravity:"
+grokbot_resolve_antigravity_dirs
+for dir in ${ANTIGRAVITY_DIRS_MISSING[@]+"${ANTIGRAVITY_DIRS_MISSING[@]}"}; do
+  echo "  $dir not found, skipping"
+done
+for dir in ${ANTIGRAVITY_DIRS[@]+"${ANTIGRAVITY_DIRS[@]}"}; do
+  add_agy_hook "$dir/config/hooks.json"
+done
+[ "${#ANTIGRAVITY_DIRS[@]}" -gt 0 ] || echo "  no Antigravity dir found (run install.sh again after installing Antigravity or creating a T3 Antigravity provider)"
+
 cat <<NEXT
 
 Next steps:
@@ -108,7 +152,10 @@ Next steps:
        $DEST/set-webhook.sh <bot-name>
      Choose grokbot and paste the URL and the Authorization header value, or choose openbot and
      paste the URL and the signing secret. OpenBot mode needs python3.
-  3. While testing: tail -f $DEST/notify.log  (turns without a marker show up as no-marker)
-  4. Optional: tune thresholds or name extra Claude config dirs in $DEST/config
+  3. Antigravity: a session reads hooks.json when it starts, so test in a new session or thread. T3 gives
+     every Antigravity provider profile its own hooks.json: after you add a new Antigravity provider in T3,
+     run ./install.sh again (the log shows antigravity-hooks-missing <dir> until you do).
+  4. While testing: tail -f $DEST/notify.log  (turns without a marker show up as no-marker)
+  5. Optional: tune thresholds or name extra Claude or Antigravity config dirs in $DEST/config
      (copy examples/config.example; install.sh never overwrites it).
 NEXT

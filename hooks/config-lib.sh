@@ -11,8 +11,12 @@
 # grokbot_resolve_claude_dirs
 #   Fills the array CLAUDE_DIRS with the Claude config dirs to touch and CLAUDE_DIRS_MISSING
 #   with explicitly named dirs that do not exist. See the function for the rules.
+#
+# grokbot_resolve_antigravity_dirs
+#   Fills the array ANTIGRAVITY_DIRS with the Antigravity "gemini dirs" (the parents of config/hooks.json)
+#   and ANTIGRAVITY_DIRS_MISSING with explicitly named ones that do not exist.
 
-GROKBOT_CONFIG_KEYS="GROKBOT_CLAUDE_DIRS GROKBOT_EXTRA_CLAUDE_DIRS GROKBOT_STALL_MINUTES GROKBOT_STALE_SECONDS GROKBOT_STATE_DIR GROKBOT_REGISTRY GROKBOT_SUMMARY_MAX GROKBOT_T3_CLI GROKBOT_T3_DB GROKBOT_T3_DB_LOOKUP GROKBOT_ROUTE_PARENT GROKBOT_ROUTE_PROJECT GROKBOT_APPROVAL_MINUTES GROKBOT_ATOLL_URL GROKBOT_ATOLL_ORG GROKBOT_ATOLL_LIVE_BOTS GROKBOT_ATOLL_SHADOW_BOTS GROKBOT_ATOLL_KEY_FILE"
+GROKBOT_CONFIG_KEYS="GROKBOT_CLAUDE_DIRS GROKBOT_EXTRA_CLAUDE_DIRS GROKBOT_ANTIGRAVITY_DIRS GROKBOT_EXTRA_ANTIGRAVITY_DIRS GROKBOT_RUN_FAILURES GROKBOT_STALL_MINUTES GROKBOT_STALE_SECONDS GROKBOT_STATE_DIR GROKBOT_REGISTRY GROKBOT_SUMMARY_MAX GROKBOT_T3_CLI GROKBOT_T3_DB GROKBOT_T3_DB_LOOKUP GROKBOT_ROUTE_PARENT GROKBOT_ROUTE_PROJECT GROKBOT_APPROVAL_MINUTES GROKBOT_ATOLL_URL GROKBOT_ATOLL_ORG GROKBOT_ATOLL_LIVE_BOTS GROKBOT_ATOLL_SHADOW_BOTS GROKBOT_ATOLL_KEY_FILE"
 
 # Expand a leading ~ or $HOME in each colon-separated entry. Prints the rewritten list.
 grokbot__expand_home() {
@@ -61,7 +65,7 @@ grokbot_load_config() {
         ;;
     esac
     case "$key" in
-      GROKBOT_CLAUDE_DIRS|GROKBOT_EXTRA_CLAUDE_DIRS|GROKBOT_STATE_DIR|GROKBOT_ATOLL_KEY_FILE) value="$(grokbot__expand_home "$value")" ;;
+      GROKBOT_CLAUDE_DIRS|GROKBOT_EXTRA_CLAUDE_DIRS|GROKBOT_ANTIGRAVITY_DIRS|GROKBOT_EXTRA_ANTIGRAVITY_DIRS|GROKBOT_STATE_DIR|GROKBOT_ATOLL_KEY_FILE) value="$(grokbot__expand_home "$value")" ;;
     esac
     [ -n "$value" ] || continue
     printf -v "$key" '%s' "$value"
@@ -116,5 +120,47 @@ grokbot_resolve_claude_dirs() {
     fi
   fi
   unset -f grokbot__add_dir
+  return 0
+}
+
+# Which Antigravity (agy) gemini dirs to touch, existing ones only, each once (by physical path). The hooks
+# live in <dir>/config/hooks.json. A plain agy uses ~/.gemini; T3 Code runs agy with its own profile dir per
+# Antigravity provider instance, ${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/<hash>/, and links
+# nothing from ~/.gemini into it, so each profile needs its own hooks.json.
+#   GROKBOT_ANTIGRAVITY_DIRS set (env or config): exactly those dirs, colon separated.
+#   otherwise: ~/.gemini and every T3 profile dir, plus GROKBOT_EXTRA_ANTIGRAVITY_DIRS (colon separated).
+# Missing explicitly named dirs are listed in ANTIGRAVITY_DIRS_MISSING. Nothing is created here.
+grokbot_resolve_antigravity_dirs() {
+  ANTIGRAVITY_DIRS=()
+  ANTIGRAVITY_DIRS_MISSING=()
+  local seen=$'\n' d r parts p
+
+  grokbot__add_agy_dir() {   # $1: dir; $2: "explicit" when a missing dir should be reported
+    d="${1%/}"
+    [ -n "$d" ] || return 0
+    if [ ! -d "$d" ]; then
+      [ "${2:-}" != explicit ] || ANTIGRAVITY_DIRS_MISSING+=("$d")
+      return 0
+    fi
+    r="$(cd -P -- "$d" 2>/dev/null && pwd -P)" || return 0
+    case "$seen" in *$'\n'"$r"$'\n'*) return 0 ;; esac
+    seen="$seen$r"$'\n'
+    ANTIGRAVITY_DIRS+=("$d")
+  }
+
+  if [ -n "${GROKBOT_ANTIGRAVITY_DIRS:-}" ]; then
+    IFS=: read -r -a parts <<< "$GROKBOT_ANTIGRAVITY_DIRS"
+    for p in ${parts[@]+"${parts[@]}"}; do grokbot__add_agy_dir "$p" explicit; done
+  else
+    grokbot__add_agy_dir "$HOME/.gemini"
+    for d in "${T3CODE_HOME:-$HOME/.t3}"/userdata/providers/antigravity/*/; do
+      grokbot__add_agy_dir "$d"
+    done
+    if [ -n "${GROKBOT_EXTRA_ANTIGRAVITY_DIRS:-}" ]; then
+      IFS=: read -r -a parts <<< "$GROKBOT_EXTRA_ANTIGRAVITY_DIRS"
+      for p in ${parts[@]+"${parts[@]}"}; do grokbot__add_agy_dir "$p" explicit; done
+    fi
+  fi
+  unset -f grokbot__add_agy_dir
   return 0
 }

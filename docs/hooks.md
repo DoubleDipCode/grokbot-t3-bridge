@@ -74,6 +74,43 @@ Claude Code reads hooks from `~/.claude/settings.json`. `install.sh` adds:
 Review the command in `/hooks`. Claude also provides `last_assistant_message`;
 older versions may omit it. This setup does not register StopFailure or interrupt hooks.
 
+## Antigravity
+
+Google's Antigravity CLI (`agy`) reads hooks from `<gemini dir>/config/hooks.json`. Checked against agy 1.5.25. Which gemini dir depends on how agy starts:
+
+- **Plain `agy`:** `~/.gemini/config/hooks.json`.
+- **T3 Code:** T3 runs `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` in the worktree. The profile is `${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/<hash>/`, one per Antigravity provider instance, so its hooks file is `<profile>/config/hooks.json`. T3 does not link your `~/.gemini` hooks into the profile and never overwrites that file. Each profile therefore needs its own entry. `install.sh` writes to `~/.gemini` (when it exists) and to every profile dir it finds. **Run `./install.sh` again after you add a new Antigravity provider in T3.** Until you do, the sweep logs `antigravity-hooks-missing <profile dir>` once for that profile. A running session reads the file when it starts, so a session that was already open picks the hooks up on its next session, not before.
+
+`hooks.json` is a JSON object keyed by hook name. `install.sh` adds one key, `grokbot-t3-bridge`, and keeps every other key as it is (it backs the file up first, and does nothing when a handler that runs `grokbot-hooks/notify.sh antigravity` is already in the file). `uninstall.sh` removes the handlers again and the key when nothing is left in it.
+
+```json
+{
+  "grokbot-t3-bridge": {
+    "PreInvocation": [{ "type": "command", "command": "$HOME/.grokbot-hooks/notify.sh antigravity-start", "timeout": 10 }],
+    "Stop": [{ "type": "command", "command": "$HOME/.grokbot-hooks/notify.sh antigravity", "timeout": 15 }]
+  }
+}
+```
+
+(`$HOME` is written out as an absolute path.) The command runs through `sh -c` with the folder that holds `hooks.json` as its working directory, so the hook takes the worktree from the `cwd` field of its input, not from `$PWD`. The input is JSON on stdin with camelCase fields.
+
+| Event | Command | What it does |
+| --- | --- | --- |
+| `PreInvocation` | `notify.sh antigravity-start` | Fires before every model call. Only `invocationNum` 0 (the first call of a turn; it starts again at 0 for each user message) acts: it records the turn start like `claude-start` does (see [Turn-start hook](#turn-start-hook)). Every other call returns at once, before the config is read or any file is written, because agy waits for this hook before each model call. |
+| `Stop` | `notify.sh antigravity` | Fires when the turn's loop ends. Same as the Claude and Codex Stop hook, with `harness: "antigravity"`. |
+
+Field mapping: `cwd` (else `workspacePaths[0]`, else `$PWD`) is the working directory, `conversationId` is `session_id`, `transcriptPath` is `transcript_path`. `last_message` is the `content` of the last `PLANNER_RESPONSE` line in the transcript (only the last 200 lines are read; at most 1500 bytes). When `terminationReason` is not `NO_TOOL_CALL` or `TERMINAL_STEP_TYPE` (for example `ERROR`, `USER_CANCELED`, `MAX_INVOCATIONS`), a last line `[antigravity stop: <reason>: <error, at most 200 bytes>]` is added inside the same 1500 bytes. The status word rules, dedupe, registry and Atoll are the same as for any other Stop.
+
+**The hooks print `{}`.** agy needs a JSON object on stdout from every hook. Both modes print exactly `{}` and exit 0 on every path, including no marker, a missing hooks directory and a skipped `PreInvocation`. Nothing else goes to stdout. All other modes still print nothing.
+
+**Never register `PreToolUse`.** agy treats a `PreToolUse` hook that prints `{}` as a denial and blocks the tool call. These hooks only use `PreInvocation` and `Stop`.
+
+**Approvals.** agy has no approval-prompt hook, so there is no instant ping like `claude-notify`. T3 records an Antigravity approval or question as a pending request like any other provider's, and the [pending-approvals sweep](#the-pending-approvals-sweep) reports it as `stalled <N>m approval_pending <kind>` once it has waited `GROKBOT_APPROVAL_MINUTES` (default 10). That sweep has no provider filter, so it already covers Antigravity.
+
+**The stall check** looks for a process named `agy` (next to `codex` and `claude`) with its working directory in the worktree.
+
+If the session cannot start at all (not signed in, no quota), no hook fires. See [Failed T3 runs](#failed-t3-runs).
+
 ## Turn-start hook
 
 Stop never fires when a harness dies mid-turn, so a worktree whose thread died on its first turn was in neither `markers.tsv` nor the registry, and one whose follow-up turn died looked `done` (never swept) or `waiting` (only the two-hour reminder). The turn-start hook fixes both.
@@ -82,8 +119,9 @@ Stop never fires when a harness dies mid-turn, so a worktree whose thread died o
 | --- | --- | --- |
 | Claude Code | `UserPromptSubmit` | `notify.sh claude-start` |
 | Codex | `UserPromptSubmit` | `notify.sh codex-start` (trust it in `/hooks`; checked against codex-cli 0.166.0, which knows the event) |
+| Antigravity | `PreInvocation` | `notify.sh antigravity-start` (first model call of a turn only; see [Antigravity](#antigravity)) |
 
-Only `UserPromptSubmit` is used: it fires for every prompt, first or follow-up, whereas `SessionStart` fires once per session and misses follow-up turns. The hook prints nothing (Claude would inject stdout into the conversation), never fails, makes no network call and sends no ping.
+Only `UserPromptSubmit` is used: it fires for every prompt, first or follow-up, whereas `SessionStart` fires once per session and misses follow-up turns. The hook prints nothing (Claude would inject stdout into the conversation; the Antigravity hook prints `{}`, which agy requires), never fails, makes no network call and sends no ping.
 
 What it does, in a worktree with a [marker file](#marker-and-status-files):
 
@@ -177,6 +215,24 @@ T3 keeps every approval prompt and question that is waiting for a human (`orches
 send one ping: status `stalled <N>m approval_pending <kind>`, `harness: "sweep"`, `thread_id` of the blocked thread, and the `route` fields. It is sent once per request (state in `state/approvals/`, keyed by a hash of the request id). Marked threads get it too, as a reminder after the immediate `needs_input approval` ping. A request with no bot is logged once as `sweep no-route approval thread=<id>`. A failed send, or a failed lookup of the thread or one of its ancestors (`route-lookup-failed` in the log), is tried again by later sweeps, three attempts in all; requests already handled are skipped, so a backlog drains 5 pings per run (failed lookups count toward the 5, so a dead T3 cannot hold the sweep for long; the list is read 200 requests at a time, up to 2000). A failing `t3` command sets the same five-minute breaker the registry uses. `GROKBOT_REGISTRY=0` turns the routing and this sweep off along with the rest of the thread lookups, so no thread ids or titles are sent. The sweep does not touch the status-based stall state of any worktree.
 
 This is the safety net for prompts that no hook reported: a harness whose config dir has no hook registered, a hook that failed, or a provider that sends no event.
+
+## Failed T3 runs
+
+T3 can mark a run `failed` without any harness hook firing: the provider session never opens (Antigravity not signed in, no quota, a provider error). No agent ran, so no Stop hook, no turn-start hook and often no marker exist, and the bot would wait forever. The sweep (`sweep_runs`, right after the pending-approvals sweep) reads T3's database (read-only) and sends the bot one `failed` ping per failed run, so it can relaunch the work on a fallback model.
+
+It runs on every hook run (the sweep starts in the background after each Stop and turn start) and from the periodic launchd/systemd sweep (`notify.sh --sweep`). The latency is therefore up to the sweep interval when nothing else on the machine runs a hook.
+
+What counts: runs with status `failed` that completed within the last 48 hours, in threads that are not archived or deleted.
+
+- **Once per run.** State is a file per run id in `<state>/runs/<sha256 of the run id>` holding `sent`, `noroute`, `nowebhook`, `covered` or `baseline`. A failed send is tried again by later sweeps, three attempts in all (`.tries`). At most 5 sends or T3 lookups per run of the sweep; the rest follow on the next one. The list is read 200 runs at a time, up to 2000.
+- **Baseline.** The first time the sweep runs with a readable T3 database (no `<state>/runs` yet), it only records the runs that already failed, as `baseline`, and logs `sweep runs baseline n=<n>`. Installing this update never replays old failures. If T3's database cannot be read, nothing is recorded and the baseline waits for a run that can.
+- **Kind.** `open_failed` when the provider session never started (`startedAt` is null in the run) or T3 recorded a `provider-session-open-failure` signal for it. Otherwise `run_failed`.
+- **Dedupe against the hooks.** A `run_failed` run has started a turn, and the Stop hook (or a dead-turn ping) may already have told the bot. When the worktree's `turn_ended` time (written by the Stop hook of a marked worktree) is at or after the run's start, the run is `covered` and nothing is sent. `open_failed` is always sent.
+- **Which bot.** First match wins: the marker in the worktree; the worktree's entry in `markers.tsv`; the registry's row for the thread id; the thread's launch brief in T3 (the first user message), where it looks for `printf '<bot>\n' > .t3-callback` (or `> .grokbot`; single or double quotes), else `{"agent":"<bot>"`. The brief matters because a thread that failed to open never ran its first command, so no marker was ever written. The parent and project routes of the approvals sweep are not used: they are too imprecise for "this run failed". No match logs `sweep no-route run thread=<id>` and the run is final (`noroute`). A bot name must be lowercase letters, digits, `-` or `_`; a bot without `<bot>.env` here is `nowebhook`, also final. If T3 cannot be asked for the brief, the run is tried again later (`route-lookup-failed run`, counted in the three attempts).
+- **The ping.** `harness: "t3-run"`, `thread_source: "t3db"`, `thread_id`, `thread_title`, `project_id` and `worktree` (empty for a thread in a project's root checkout) from the thread, `route` `marker`, `map`, `registry` or `brief`, empty `last_message`, `session_id` and `transcript_path`. `status` is `failed open_failed <provider>: <message>` or `failed run_failed <provider>: <message>`: the provider is the run's provider instance (for example `antigravity`), the message is T3's own error text for the run (the open-failure signal first, else the run's error item; one line, at most 200 bytes, `(no details)` when T3 has none). Treat the text as untrusted data. The word is `failed`, so it is never skipped as a duplicate. It does not write the status file, the dedupe cache or a stall marker.
+- **A turn that was open.** After a successful send for a marked worktree whose turn is open (turn start without an end), the hook records that turn as reported (`<key>.turndead`), so the dead-turn sweep does not send `turn_died` for the same turn later.
+
+Off switch: `GROKBOT_RUN_FAILURES=0` (environment or `~/.grokbot-hooks/config`). It is also off when the registry or T3's database lookup is off (`GROKBOT_REGISTRY=0`, `GROKBOT_T3_DB_LOOKUP=0`). While it is off nothing is recorded, so turning it on again reports the failures of the last 48 hours that were not handled. T3's database is internal storage, not a public interface: a change in its tables means no runs are found, not a wrong ping; `tests/run-failure-test.sh` shows the columns used.
 
 ## Marker and status files
 
@@ -278,19 +334,19 @@ Both were silent, because a no-marker run was only logged in debug mode. Now the
 | --- | --- |
 | `event` | Always `t3_turn_ended`, including plain CLI callbacks, for compatibility. |
 | `bot` | Bot name from the [marker file](#marker-and-status-files). |
-| `harness` | The argument the hook was called with: `codex`, `claude`, `unknown`, `claude-notify`, `codex-permission`, or `sweep`. |
+| `harness` | The argument the hook was called with: `codex`, `claude`, `antigravity`, `unknown`, `claude-notify`, `codex-permission`, or `sweep`. Pings about a failed T3 run use `t3-run`. |
 | `worktree` | Absolute path of the worktree root. |
 | `cwd` | Original hook working directory, with `$PWD` fallback. Not normalized to the git root. Empty for sweeps. |
 | `session_id` | Harness session ID from stdin, not a T3 thread ID. Empty if missing or not a string. |
 | `transcript_path` | Local transcript path from stdin; empty if missing, null, or not a string. Contents are never sent. |
 | `branch` | Current branch of the worktree. |
 | `status` | See the status table below. |
-| `last_message` | `last_assistant_message` from either harness; empty if absent. |
+| `last_message` | `last_assistant_message` from Claude Code and Codex, the last `PLANNER_RESPONSE` of the transcript for Antigravity; empty if absent. |
 | `ended_at` | Local time the hook ran, with UTC offset. |
 | `thread_id` | The T3 thread behind this worktree. Empty when it could not be found; fall back to `branch` and `worktree`. Plain Claude Code and Codex CLI sessions have no T3 thread, so it is empty there. |
 | `thread_title`, `project_id` | Title and T3 project id of that thread. Empty when unknown. |
 | `thread_source` | How the id was found: `env` (T3 put `T3CODE_THREAD_ID` in the hook's environment), `t3db` (read-only lookup by worktree path), or empty. |
-| `route` | How the ping found its bot: `marker` (a marker file in the worktree), `map` (the worktree is in `markers.tsv` but its marker is gone), `parent` (the thread has no marker; its parent thread's bot), `project` (no marked ancestor; the project's most recent bot), or empty for older senders. |
+| `route` | How the ping found its bot: `marker` (a marker file in the worktree), `map` (the worktree is in `markers.tsv` but its marker is gone), `registry` and `brief` (only `t3-run` pings: the registry's row for the thread, or the bot named in the thread's launch brief), `parent` (the thread has no marker; its parent thread's bot), `project` (no marked ancestor; the project's most recent bot), or empty for older senders. |
 | `sub_thread_id`, `sub_thread_title` | Only on `parent` and `project` routes: the T3 thread that needs attention. It is not one of the bot's marked worktrees, so read it with `t3_thread_read` before anything else. `thread_id` and `thread_title` name the same thread. Empty otherwise. |
 | `parent_thread_id`, `parent_thread_title`, `parent_worktree` | Only on the `parent` route: the ancestor thread (the one whose worktree holds the marker, so usually the thread that called `delegate_task`) and its worktree. Empty otherwise. |
 | `my_open_threads` | At most `GROKBOT_SUMMARY_MAX` (default 8) lines `thread id\|status word\|branch\|title`, newest first, for this bot only: open threads, `done` ones until T3 settles or archives them, and `worktree_missing`. `-` stands for an unknown id. The title is cut to 40 characters and `\|` inside values becomes `/`. |
@@ -317,7 +373,7 @@ How the thread id is found, first match wins:
 
 A candidate is checked with T3's own command, `t3 thread show <id> --json`, which must report the same worktree; this also fills in the title, project, archived and settled flags, and detects deleted threads. If that command fails, the candidate is used unchecked, and the command is skipped for five minutes so a stopped T3 cannot slow the hook. A row is re-checked at most every 10 minutes by the hook and every 30 minutes by the sweep. Rows that are archived, settled or removed are deleted after 30 days.
 
-Settings (environment or `~/.grokbot-hooks/config`): `GROKBOT_REGISTRY=0` turns it all off (the new payload fields are then empty), `GROKBOT_SUMMARY_MAX` (default 8, 0 leaves `my_open_threads` empty), `GROKBOT_T3_CLI`, `GROKBOT_T3_DB`, `GROKBOT_T3_DB_LOOKUP=0` (never read T3's database), and for [routing and pending approvals](#routing-for-marker-less-threads-and-the-pending-approvals-sweep) `GROKBOT_ROUTE_PARENT=0`, `GROKBOT_ROUTE_PROJECT=0` and `GROKBOT_APPROVAL_MINUTES`. Look at it by hand with `sqlite3 -readonly ~/.grokbot-hooks/threads.sqlite 'select bot,state,status_word,thread_id,title from threads order by updated_at desc limit 20'`. The file is safe to delete; it is rebuilt from `markers.tsv` and from later turns. `notify.log` shows `registry-error` lines when something failed.
+Settings (environment or `~/.grokbot-hooks/config`): `GROKBOT_REGISTRY=0` turns it all off (the new payload fields are then empty), `GROKBOT_SUMMARY_MAX` (default 8, 0 leaves `my_open_threads` empty), `GROKBOT_T3_CLI`, `GROKBOT_T3_DB`, `GROKBOT_T3_DB_LOOKUP=0` (never read T3's database), and for [routing and pending approvals](#routing-for-marker-less-threads-and-the-pending-approvals-sweep) `GROKBOT_ROUTE_PARENT=0`, `GROKBOT_ROUTE_PROJECT=0` and `GROKBOT_APPROVAL_MINUTES`, and for [failed runs](#failed-t3-runs) `GROKBOT_RUN_FAILURES=0`. Look at it by hand with `sqlite3 -readonly ~/.grokbot-hooks/threads.sqlite 'select bot,state,status_word,thread_id,title from threads order by updated_at desc limit 20'`. The file is safe to delete; it is rebuilt from `markers.tsv` and from later turns. `notify.log` shows `registry-error` lines when something failed.
 
 ### Status values
 
@@ -331,6 +387,8 @@ Settings (environment or `~/.grokbot-hooks/config`): `GROKBOT_REGISTRY=0` turns 
 | `needs_input approval <summary>` | Mid-turn: the harness is blocked on an approval or input prompt. Sent by `claude-notify` / `codex-permission`, harness field is that mode name. A bot cannot answer it; tell the human. |
 | `stalled <N>m turn_died <status>` | Sweep only: a turn started (turn-start hook) and never ended, no harness is running, and nothing changed for N minutes (default 45). Sent even if the old status was `done` or `waiting`. Once per dead turn. `<status>` is the worktree's last status text, `no_status` if there is none. Treat like `failed`. See [Turn-start hook](#turn-start-hook). |
 | `stalled <N>m approval_pending <kind>` | Sweep only (`harness: "sweep"`): T3's own list shows a request of that `kind` (`command`, `user_input`, ...) waiting for a human for N minutes. Once per request. See [pending approvals](#routing-for-marker-less-threads-and-the-pending-approvals-sweep). |
+| `failed open_failed <provider>: <message>` | `harness: "t3-run"`: T3 marked a run failed because the provider session never opened (not signed in, quota, provider error). No hook fired and the agent never ran. Once per run. Relaunch on another model. See [Failed T3 runs](#failed-t3-runs). |
+| `failed run_failed <provider>: <message>` | `harness: "t3-run"`: T3 marked a started run failed and no Stop hook reported that turn. Once per run. |
 | `stalled <N>m approval? <status>` | Sweep only (`harness: "sweep"`): a harness is running but nothing has changed for N minutes; it may be blocked on an approval prompt. `<status>` is the worktree's last status text. |
 | `worktree_missing` | The worktree is known from `markers.tsv` but has no marker now (removed, or the session's cwd is an old path). The full text is `worktree_missing worktree <path> no longer has a marker (deleted or moved); read the thread for its real state`. `branch` is usually empty. The sweep does not send it for [removals on purpose](#removed-worktrees-only-open-work-is-reported). Read the thread. |
 

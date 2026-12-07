@@ -27,6 +27,7 @@
 #   GROKBOT_T3_DB_LOOKUP=0     never read T3's database
 #   GROKBOT_ROUTE_PARENT=0     do not route a thread without a marker to its parent thread's bot
 #   GROKBOT_ROUTE_PROJECT=0    do not fall back to the project's bot for such a thread
+#   GROKBOT_RUN_FAILURES=0     do not report T3 runs that failed (read in notify.sh, sweep_runs)
 
 REG_DB="${GROKBOT_REGISTRY_DB:-$DIR/threads.sqlite}"
 REG_US=$'\x1f'                       # field separator for sqlite output; cleaned values never contain it
@@ -662,6 +663,72 @@ registry_pending_requests() {
       AND CAST(strftime('%s', r.created_at) AS INTEGER) <= CAST(strftime('%s', 'now') AS INTEGER) - $1
       AND CAST(strftime('%s', r.created_at) AS INTEGER) >= CAST(strftime('%s', 'now') AS INTEGER) - $2
     ORDER BY r.created_at LIMIT 200 OFFSET ${offset//[!0-9]/};"
+}
+
+# reg_sql_line <sql expression>: the expression as one line of text for sqlite's line-based output
+# (no line breaks, tabs or separator characters, NULL as empty).
+reg_sql_line() {
+  printf "replace(replace(replace(replace(COALESCE(%s,''),char(10),' '),char(13),' '),char(9),' '),char(31),' ')" "$1"
+}
+
+# registry_failed_runs <max age s> [offset]: one line per run that T3 marked failed within the last
+# <max age s> seconds, for threads that are not archived or deleted; oldest first, at most 200 per page,
+# from [offset] on. Fields (REG_US separated): run id, thread id, provider instance, startedAt (epoch
+# seconds, empty when the provider session never opened), completed time (epoch seconds), 1 when T3
+# recorded a provider-session-open-failure signal for the run, worktree path, thread title, project id,
+# failure message (the run's error item, the open-failure signal first; its message, else its title).
+# Text fields have no line breaks, tabs or separators. Returns 1 when T3's database cannot be read.
+registry_failed_runs() {
+  local offset="${2:-0}" done_at
+  reg_on || return 1
+  done_at="CAST(strftime('%s', COALESCE(r.completed_at, json_extract(r.payload_json,'\$.completedAt'), r.requested_at)) AS INTEGER)"
+  reg_t3_query "SELECT r.run_id, r.thread_id,
+      $(reg_sql_line "COALESCE(NULLIF(r.provider_instance_id,''), json_extract(r.payload_json,'\$.providerInstanceId'), r.provider)"),
+      CAST(strftime('%s', json_extract(r.payload_json,'\$.startedAt')) AS INTEGER),
+      $done_at,
+      EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.run_id = r.run_id AND i.type = 'error'
+        AND i.turn_item_id LIKE '%:signal:provider-session-open-failure'),
+      $(reg_sql_line "json_extract(t.payload_json,'\$.worktreePath')"),
+      $(reg_sql_line "t.title"),
+      COALESCE(t.project_id,''),
+      $(reg_sql_line "(SELECT COALESCE(NULLIF(json_extract(i.payload_json,'\$.failure.message'),''), json_extract(i.payload_json,'\$.title'))
+          FROM orchestration_v2_projection_turn_items i WHERE i.run_id = r.run_id AND i.type = 'error'
+          ORDER BY (i.turn_item_id LIKE '%:signal:provider-session-open-failure') DESC, i.ordinal LIMIT 1)")
+    FROM orchestration_v2_projection_runs r
+    JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+    WHERE r.status = 'failed' AND t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND $done_at >= CAST(strftime('%s', 'now') AS INTEGER) - $1
+    ORDER BY $done_at, r.run_id LIMIT 200 OFFSET ${offset//[!0-9]/};"
+}
+
+# registry_thread_bot <thread id>: the bot of the registry's row for that thread, even when the bot has
+# no webhook file (the caller says so). Prints nothing when the registry does not know the thread.
+registry_thread_bot() {
+  [ -n "$1" ] && reg_on && [ -f "$REG_DB" ] || return 1
+  reg_q "$1"
+  reg_run <<< "SELECT bot FROM threads WHERE thread_id=$REG_Q ORDER BY updated_at DESC LIMIT 1;" | tr -cd 'a-z0-9_-'
+}
+
+# registry_thread_brief_bot <thread id>: the bot named by the thread's first message in T3 (the launch
+# brief), for a thread that failed before it could write its marker. Looks for the brief's marker
+# command, printf '<bot>\n' > .t3-callback (or > .grokbot), else {"agent":"<bot>"}. Prints the bot.
+# Returns 1 when the brief names none, 2 when T3 could not be asked.
+registry_thread_brief_bot() {
+  local text bot
+  reg_on || return 2
+  reg_q "$1"
+  text="$(reg_t3_query "SELECT substr(COALESCE(json_extract(i.payload_json,'\$.text'),''), 1, 200000)
+    FROM orchestration_v2_projection_turn_items i
+    LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = i.run_id
+    WHERE i.thread_id = $REG_Q AND i.type = 'user_message'
+    ORDER BY COALESCE(r.ordinal, 0), i.ordinal, i.updated_at LIMIT 1;")" || return 2
+  [ -n "$text" ] || return 1
+  # \x27 and \x22 are the two quote characters.
+  bot="$(printf '%s' "$text" | perl -0777 -ne '
+    if (/printf\s+([\x27\x22])([a-z0-9_-]+)\\n\1\s*>\s*[\x27\x22]?\S*?\.(?:t3-callback|grokbot)(?![\w-])/) { print $2 }
+    elsif (/\{\s*\\?\x22agent\\?\x22\s*:\s*\\?\x22([a-z0-9_-]+)\\?\x22/) { print $1 }' 2>/dev/null)"
+  [ -n "$bot" ] || return 1
+  printf '%s' "$bot"
 }
 
 # registry_summary <bot>: sets SUMMARY_JSON (a JSON array of at most GROKBOT_SUMMARY_MAX strings

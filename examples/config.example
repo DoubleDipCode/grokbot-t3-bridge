@@ -22,6 +22,13 @@
 # each launched with its own CLAUDE_CONFIG_DIR somewhere outside your home directory).
 # GROKBOT_EXTRA_CLAUDE_DIRS=/srv/claude/team-a:/srv/claude/team-b
 
+# Antigravity (agy) gemini dirs that install.sh/uninstall.sh touch, colon separated. The hooks go to
+# <dir>/config/hooks.json. By default: ~/.gemini (when it exists) and every T3 Code Antigravity profile,
+# ${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/*/. Setting the first replaces that list entirely
+# (extras are ignored); the second adds dirs to it. A T3 profile created later needs install.sh again.
+# GROKBOT_ANTIGRAVITY_DIRS=~/.gemini:~/.t3/userdata/providers/antigravity/<hash>
+# GROKBOT_EXTRA_ANTIGRAVITY_DIRS=/srv/agy/team-a
+
 # Minutes without a status change or ping before the sweep sends a stall alert (default 45).
 # GROKBOT_STALL_MINUTES=45
 
@@ -57,3 +64,7 @@
 # GROKBOT_ATOLL_SHADOW_BOTS="bot-a bot-b"
 # GROKBOT_ATOLL_LIVE_BOTS=""
 # GROKBOT_ATOLL_URL=https://atollhq.com
+
+# Report T3 runs that failed without any hook firing (for example an Antigravity session that could not
+# open) with one "failed open_failed ..." ping per run. Set to 0 to turn it off (default 1).
+# GROKBOT_RUN_FAILURES=1

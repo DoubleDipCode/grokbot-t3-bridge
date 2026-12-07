@@ -13,6 +13,8 @@ Which harness do you use? Follow one path:
   track the session ID and transcript path; continue with `claude -p --resume`.
 - **[Plain Codex CLI](docs/codex-cli.md):** start with `codex` or `codex exec`;
   track the session ID; continue with `codex exec resume`.
+- **Google Antigravity CLI (`agy`)**, plain or run by T3 Code: `Stop` and
+  `PreInvocation` hooks, installed by `install.sh`. See [docs/hooks.md](docs/hooks.md#antigravity).
 
 All paths use the same `notify.sh`, marker, status words, and webhook setup.
 For plain CLI use, the bot needs shell access to the agent machine to read local
@@ -85,7 +87,7 @@ You need macOS or Linux with `bash`, `jq`, `git`, `perl`, `shasum` and `curl` on
    ./install.sh
    ```
 
-   This copies the scripts to `~/.grokbot-hooks`, then adds `Stop` and `PermissionRequest` entries to `~/.codex/hooks.json` and `Stop` and `Notification` entries to every Claude config dir it finds: `~/.claude`, `$CLAUDE_CONFIG_DIR`, and every other `~/.claude-*` directory that contains a `settings.json` (for example one per provider, set with `CLAUDE_CONFIG_DIR`). See [Configuration](#configuration) to add or replace dirs. It merges into existing JSON without dropping other keys and prints none of their contents. Running it again changes nothing.
+   This copies the scripts to `~/.grokbot-hooks`, then adds `Stop` and `PermissionRequest` entries to `~/.codex/hooks.json` and `Stop` and `Notification` entries to every Claude config dir it finds: `~/.claude`, `$CLAUDE_CONFIG_DIR`, and every other `~/.claude-*` directory that contains a `settings.json` (for example one per provider, set with `CLAUDE_CONFIG_DIR`). See [Configuration](#configuration) to add or replace dirs. It also adds a `grokbot-t3-bridge` entry (`PreInvocation` and `Stop`) to `config/hooks.json` in `~/.gemini` and in every T3 Code Antigravity profile (`~/.t3/userdata/providers/antigravity/*/`); run `./install.sh` again after you add a new Antigravity provider in T3, because each profile has its own hooks file ([Antigravity](docs/hooks.md#antigravity)). It merges into existing JSON without dropping other keys and prints none of their contents. Running it again changes nothing.
 
 3. **Trust the hook in Codex.** Run `codex`, type `/hooks`, and trust the "Notifying Grok Bot" hook. Trust the `PermissionRequest` one as well. Claude Code has no trust step. See [docs/hooks.md](docs/hooks.md).
 
@@ -143,7 +145,7 @@ scripts/sync-global-rules.sh      builds ~/.codex/AGENTS.md from the shared rule
 scripts/install-global-rules.sh   backs up, installs the sync script and its launchd agent
 scripts/uninstall-global-rules.sh removes the launchd agent again
 hooks/config-lib.sh       shared parser for the optional config file and Claude dir detection
-hooks/notify.sh           Stop hook, turn-start hook, approval-prompt pings and sweeps: reads marker + status, POSTs to the bot
+hooks/notify.sh           Stop hook, turn-start hook, approval-prompt pings and sweeps (stalls, pending approvals, failed T3 runs): reads marker + status, POSTs to the bot
 hooks/registry-lib.sh     thread registry (threads.sqlite): finds the T3 thread for each worktree, builds my_open_threads,
                           routes marker-less sub-threads to their parent's bot, lists T3's pending approvals
 hooks/set-webhook.sh      stores one bot's webhook (Grok Bot URL + auth, or OpenBot URL + signing secret) in a chmod 600 file
@@ -218,6 +220,8 @@ A builder that a bot's thread starts with `delegate_task` (or any thread a bot l
 - **Routing.** An approval ping from a worktree with no marker asks T3 who the thread's parent is (`lineage.parentThreadId`, the same value `t3 thread show --json` calls `parentThreadId`) and walks up to the first ancestor whose worktree has a marker (or whose thread id the registry already knows). That ancestor's bot gets the ping, with `route: "parent"`, `sub_thread_id`, `sub_thread_title` and `parent_thread_id`. A thread that an agent launched over MCP and that has no bot-owned ancestor goes to the bot that last worked in the same T3 project (`route: "project"`). Threads you start yourself in the T3 window never take that fallback. Turn off with `GROKBOT_ROUTE_PARENT=0` / `GROKBOT_ROUTE_PROJECT=0`.
 - **Pending approvals sweep.** T3 itself keeps every approval prompt and question that is still waiting for a human. The sweep reads that list (read-only) and pings once per request for anything older than `GROKBOT_APPROVAL_MINUTES` (default 10), as `stalled <N>m approval_pending <kind>`, for marked threads and routed sub-threads alike. This also catches a prompt that no hook reported. It sends at most 5 pings per run and retries a failed send or lookup twice. `GROKBOT_REGISTRY=0` turns both off.
 
+- **Failed runs.** T3 can mark a run `failed` when the provider session never opens (for example Antigravity is not signed in). No hook fires then, so the sweep sends the thread's bot one `failed open_failed <provider>: <message>` ping per run (`failed run_failed ...` for a run that started, unless the Stop hook already reported it), with `harness: "t3-run"`. The first sweep only records failures that already exist. `GROKBOT_RUN_FAILURES=0` turns it off. Details: [docs/hooks.md](docs/hooks.md#failed-t3-runs).
+
 Stop and dead-turn pings are unchanged and still need the marker: a sub-thread's turn ending is reported to its parent thread by T3 itself. Details and risks (T3's database is internal storage): [docs/hooks.md](docs/hooks.md#routing-for-marker-less-threads-and-the-pending-approvals-sweep).
 
 If your threads keep stopping on approval prompts for harmless commands, see [docs/approval-prompts.md](docs/approval-prompts.md).
@@ -225,7 +229,7 @@ If your threads keep stopping on approval prompts for harmless commands, see [do
 
 ## Dead turns
 
-A harness that dies mid-turn (crash, killed, machine slept, quota error) never fires Stop, so a turn-start hook records when each turn begins: Claude Code `UserPromptSubmit` (`notify.sh claude-start`) and Codex `UserPromptSubmit` (`notify.sh codex-start`). It sends nothing and prints nothing. In a marked worktree it adds the worktree to `markers.tsv`, writes the thread's registry row (status `running`, `started_at`, thread id through the usual resolver) and stores a `turn_started` time in the state dir; Stop stores `turn_ended`. The sweep reports a turn that started after its last end, has had no status write for `GROKBOT_STALL_MINUTES` (default 45) and has no harness running in the worktree as `stalled <N>m turn_died <last status>` (`no_status` when the status file is missing), once per dead turn, even when the old status was `done` or `waiting`. If a harness *is* running, the `approval?` rules below apply unchanged (so a quiet `done` thread is still not flagged).
+A harness that dies mid-turn (crash, killed, machine slept, quota error) never fires Stop, so a turn-start hook records when each turn begins: Claude Code `UserPromptSubmit` (`notify.sh claude-start`), Codex `UserPromptSubmit` (`notify.sh codex-start`) and Antigravity `PreInvocation` (`notify.sh antigravity-start`, first model call of a turn only). It sends nothing and prints nothing (the Antigravity hook prints `{}`, which agy requires). In a marked worktree it adds the worktree to `markers.tsv`, writes the thread's registry row (status `running`, `started_at`, thread id through the usual resolver) and stores a `turn_started` time in the state dir; Stop stores `turn_ended`. The sweep reports a turn that started after its last end, has had no status write for `GROKBOT_STALL_MINUTES` (default 45) and has no harness running in the worktree as `stalled <N>m turn_died <last status>` (`no_status` when the status file is missing), once per dead turn, even when the old status was `done` or `waiting`. If a harness *is* running, the `approval?` rules below apply unchanged (so a quiet `done` thread is still not flagged).
 
 A thread writes `.t3-callback` with its first command, after its first prompt, so that prompt's hook finds no marker. In a T3 worktree (`T3CODE_THREAD_ID` set, or a path under `~/.t3/worktrees/`) the hook leaves a small pending note instead, and the next sweep adopts it once the marker exists (or drops it if the turn ended first, or after 24 hours). Hook runs from other threads start that sweep, so a first-turn death is noticed as long as anything else on the machine runs a hook, or the launchd sweep below is installed. The hook does no network call and no `t3` CLI call beyond what the registry already caches, and does nothing outside marked or T3 worktrees. Interrupting a turn with Esc fires no Stop either; if the harness is then gone you get one `turn_died` ping.
 
@@ -243,6 +247,7 @@ The first word of `.t3-status` controls delivery:
 | `stalled <N>m turn_died <last status>` | Sweep alert: a turn started (turn-start hook) but never ended (no Stop), and no harness is left in the worktree, for at least 45 minutes. Sent whatever the old status was, `done` and `waiting` included, once per dead turn. Treat it like `failed`. See [dead turns](#dead-turns). |
 | `stalled <N>m approval? <original status>` | Sweep alert when a harness *is* running but nothing has changed for N minutes; it may be blocked on an approval prompt. See [the stall fallback](docs/hooks.md#stall-fallback-in-the-sweep). |
 | `needs_input approval ...` | Not a status-file value: the approval hooks send it mid-turn. Always sent, no dedupe, status file untouched. |
+| `failed open_failed <provider>: <message>` | Sweep alert (`harness: "t3-run"`): T3 marked a run failed because the provider session never opened. Once per run; relaunch on another model. Also `failed run_failed ...` for a started run no Stop hook reported. See [Failed T3 runs](docs/hooks.md#failed-t3-runs). |
 | `stalled <N>m approval_pending <kind>` | Sweep alert from T3's own list: a request (`command`, `user_input`, ...) has waited N minutes (at least `GROKBOT_APPROVAL_MINUTES`) for a human. Once per request. |
 | Any other word | Send for compatibility. This includes `continuing`, `turn_ended_no_status`, and `worktree_missing`. |
 
@@ -272,7 +277,7 @@ successful ping. Without a status file, the marker mtime is used. A status edit
 or rewrite resets stall dedupe. Stall attempts are stored beside the delivery
 cache before POST, so even a failed request is not repeated until status changes.
 
-The sweep uses `pgrep` to select `codex`, `claude`, `claude-code`, and
+The sweep uses `pgrep` to select `codex`, `claude`, `claude-code`, `agy`, and
 `agent-harness` processes, then `lsof` to read only their current directories.
 A directory equal to or inside the worktree suppresses this plain alert. This is cheap
 and also protects turns waiting on CI or E2E: they need not consume CPU.
@@ -314,6 +319,7 @@ Run `bash tests/stall-test.sh` for stall watchdog cases.
 Run `bash tests/turn-start-test.sh` for the turn-start hook and dead-turn cases.
 Run `bash tests/worktree-missing-test.sh` for removed worktrees (merged branch, pull request and thread states).
 Run `bash tests/route-test.sh` for sub-thread routing and the pending-approvals sweep.
+Run `bash tests/antigravity-test.sh` for the Antigravity hooks and `bash tests/run-failure-test.sh` for the failed-runs sweep.
 Run `bash tests/notify-test.sh` (and `tests/registry-test.sh`, `tests/route-test.sh`, `tests/stall-test.sh`, `tests/turn-start-test.sh`, `tests/install-test.sh`, `python3 tests/notify-http-test.py`) for isolated tests with a stub curl. The tests
 use temporary HOME, hooks, and state directories and make no real HTTP requests.
 
@@ -325,6 +331,9 @@ Everything works with no configuration. To change a default, copy [examples/conf
 | --- | --- |
 | `GROKBOT_CLAUDE_DIRS` | Claude config dirs for `install.sh` and `uninstall.sh`, colon separated like `PATH` (spaces are fine). Replaces the auto-detected list entirely (and ignores `GROKBOT_EXTRA_CLAUDE_DIRS`). |
 | `GROKBOT_EXTRA_CLAUDE_DIRS` | Same format, added to the auto-detected list (not used when `GROKBOT_CLAUDE_DIRS` is set). |
+| `GROKBOT_ANTIGRAVITY_DIRS` | Antigravity gemini dirs for `install.sh` and `uninstall.sh` (the hooks go to `<dir>/config/hooks.json`), colon separated. Replaces the auto-detected list (`~/.gemini` and the T3 Antigravity profile dirs) entirely. |
+| `GROKBOT_EXTRA_ANTIGRAVITY_DIRS` | Same format, added to the auto-detected list. |
+| `GROKBOT_RUN_FAILURES` | `0` turns off the `failed open_failed` / `failed run_failed` pings for T3 runs that failed without a hook firing ([Failed T3 runs](docs/hooks.md#failed-t3-runs)). |
 | `GROKBOT_STALL_MINUTES` | Stall threshold for the sweep (default `45`). |
 | `GROKBOT_STALE_SECONDS` | Stale reminder for `waiting` (default `7200`). |
 | `GROKBOT_STATE_DIR` | Dedupe and stall state directory. |

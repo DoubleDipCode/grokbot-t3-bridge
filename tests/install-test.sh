@@ -131,4 +131,63 @@ hasnt "$TMP/ext dir" || { echo 'FAIL: extra dirs added to a full override'; exit
   grokbot_load_config "$TMP/c"
   [ "$GROKBOT_STALL_MINUTES" = 12 ] && [ "$GROKBOT_STALE_SECONDS" = 99 ] && [ "$GROKBOT_STATE_DIR" = "$HOME/st ate" ] || { echo "FAIL: parser ($GROKBOT_STALL_MINUTES $GROKBOT_STALE_SECONDS $GROKBOT_STATE_DIR)"; exit 1; }
 ) || exit 1
-printf 'PASS: installer auto-detects Claude config dirs, honours GROKBOT_CLAUDE_DIRS and the config file (env > file), merges Notification/Stop into all Claude config dirs, Codex PermissionRequest, no secrets printed, idempotent, invalid JSON skipped, uninstall\n'
+# --- Antigravity: <gemini dir>/config/hooks.json, an object keyed by hook name. Fresh HOME. ---
+export HOME="$TMP/home3"
+unset GROKBOT_ANTIGRAVITY_DIRS GROKBOT_EXTRA_ANTIGRAVITY_DIRS T3CODE_HOME
+AGY_T3="$HOME/.t3/userdata/providers/antigravity"
+mkdir -p "$HOME/.gemini/config" "$AGY_T3/p1" "$AGY_T3/p2/config" "$AGY_T3/p3/config" "$AGY_T3/p4/config" "$TMP/agyX" "$TMP/agyY"
+echo '{"env":{"TOKEN":"sekret-agy"},"other-hook":{"PreInvocation":[{"type":"command","command":"echo hi","timeout":5}]},"keep":1}' > "$HOME/.gemini/config/hooks.json"
+echo '{}' > "$AGY_T3/p2/config/hooks.json"
+echo '{"theirs":{"Stop":[{"type":"command","command":"/x/.grokbot-hooks/notify.sh antigravity","timeout":15}]}}' > "$AGY_T3/p3/config/hooks.json"
+printf '{ broken' > "$AGY_T3/p4/config/hooks.json"
+agyc() { jq -r --arg ev "$2" '.["grokbot-t3-bridge"][$ev][]?.command' "$1"; }
+OUT="$(bash "$REPO/install.sh" 2>&1)"
+case "$OUT" in *sekret*) echo 'FAIL: installer printed hooks.json contents'; exit 1 ;; esac
+case "$OUT" in *Antigravity:*) ;; *) echo 'FAIL: no Antigravity section'; exit 1 ;; esac
+for f in "$HOME/.gemini/config/hooks.json" "$AGY_T3/p1/config/hooks.json" "$AGY_T3/p2/config/hooks.json"; do
+  [ "$(agyc "$f" PreInvocation)" = "$HOME/.grokbot-hooks/notify.sh antigravity-start" ] || { echo "FAIL: PreInvocation in $f"; exit 1; }
+  [ "$(agyc "$f" Stop)" = "$HOME/.grokbot-hooks/notify.sh antigravity" ] || { echo "FAIL: Stop in $f"; exit 1; }
+  jq -e '.["grokbot-t3-bridge"] | .PreInvocation[0].type == "command" and .PreInvocation[0].timeout == 10 and .Stop[0].timeout == 15 and (keys | sort) == ["PreInvocation","Stop"]' "$f" >/dev/null || { echo "FAIL: handler shape in $f"; exit 1; }
+  ! jq -e 'tostring | contains("PreToolUse")' "$f" >/dev/null || { echo "FAIL: PreToolUse registered in $f"; exit 1; }
+done
+[ "$(jq -r '.env.TOKEN, .keep, .["other-hook"].PreInvocation[0].command' "$HOME/.gemini/config/hooks.json" | tr '\n' ' ')" = 'sekret-agy 1 echo hi ' ] || { echo 'FAIL: other keys or hooks dropped from hooks.json'; exit 1; }
+[ "$(find "$HOME/.gemini/config" -name 'hooks.json.bak-grokbot-*' | wc -l | tr -d ' ')" = 1 ] || { echo 'FAIL: hooks.json not backed up before the change'; exit 1; }
+[ "$(find "$AGY_T3/p1" -name '*.bak-grokbot-*' | wc -l | tr -d ' ')" = 0 ] || { echo 'FAIL: backup of a file the installer just created'; exit 1; }
+[ "$(jq -r 'keys | join(",")' "$AGY_T3/p3/config/hooks.json")" = theirs ] || { echo 'FAIL: file that already runs the hook was changed'; exit 1; }
+[ "$(cat "$AGY_T3/p4/config/hooks.json")" = '{ broken' ] || { echo 'FAIL: invalid hooks.json modified'; exit 1; }
+# Idempotent: a second run changes nothing and makes no new backup.
+before="$(find "$HOME" -name '*.bak-grokbot-*' | wc -l | tr -d ' ')"
+sum1="$(cat "$HOME/.gemini/config/hooks.json" "$AGY_T3"/*/config/hooks.json | shasum)"
+bash "$REPO/install.sh" >/dev/null 2>&1
+[ "$(cat "$HOME/.gemini/config/hooks.json" "$AGY_T3"/*/config/hooks.json | shasum)" = "$sum1" ] || { echo 'FAIL: second run changed hooks.json'; exit 1; }
+[ "$(find "$HOME" -name '*.bak-grokbot-*' | wc -l | tr -d ' ')" = "$before" ] || { echo 'FAIL: second run made backups'; exit 1; }
+# A profile added later is picked up by the next run; T3CODE_HOME moves the glob.
+mkdir -p "$AGY_T3/p5"
+bash "$REPO/install.sh" >/dev/null 2>&1
+[ "$(agyc "$AGY_T3/p5/config/hooks.json" Stop)" = "$HOME/.grokbot-hooks/notify.sh antigravity" ] || { echo 'FAIL: new profile dir not picked up'; exit 1; }
+mkdir -p "$TMP/t3home/userdata/providers/antigravity/q1"
+T3CODE_HOME="$TMP/t3home" bash "$REPO/install.sh" >/dev/null 2>&1
+[ "$(agyc "$TMP/t3home/userdata/providers/antigravity/q1/config/hooks.json" Stop)" = "$HOME/.grokbot-hooks/notify.sh antigravity" ] || { echo 'FAIL: T3CODE_HOME ignored'; exit 1; }
+# GROKBOT_ANTIGRAVITY_DIRS replaces the list (a missing dir is skipped, not created); the extra list and the config file add to it.
+rm -rf "$AGY_T3/p5" "$TMP/t3home"
+OUT="$(GROKBOT_ANTIGRAVITY_DIRS="$TMP/agyX:$TMP/nope" bash "$REPO/install.sh" 2>&1)"
+[ "$(agyc "$TMP/agyX/config/hooks.json" Stop)" = "$HOME/.grokbot-hooks/notify.sh antigravity" ] || { echo 'FAIL: GROKBOT_ANTIGRAVITY_DIRS not used'; exit 1; }
+[ ! -e "$TMP/nope" ] && case "$OUT" in *"$TMP/nope not found"*) ;; *) false ;; esac || { echo 'FAIL: missing Antigravity dir handling'; exit 1; }
+printf 'GROKBOT_EXTRA_ANTIGRAVITY_DIRS=%s\n' "$TMP/agyY" > "$HOME/.grokbot-hooks/config"
+bash "$REPO/install.sh" >/dev/null 2>&1
+[ "$(agyc "$TMP/agyY/config/hooks.json" Stop)" = "$HOME/.grokbot-hooks/notify.sh antigravity" ] || { echo 'FAIL: GROKBOT_EXTRA_ANTIGRAVITY_DIRS from config not used'; exit 1; }
+# Uninstall removes ours and only ours: another handler under the same event and other hook names stay.
+jq '.["grokbot-t3-bridge"].Stop += [{type:"command",command:"echo mine"}]' "$AGY_T3/p2/config/hooks.json" > "$TMP/p2.json" && cp "$TMP/p2.json" "$AGY_T3/p2/config/hooks.json"
+echo '{"keepempty":{},"x":{"Stop":[]}}' > "$TMP/agyX/config/hooks.json"
+jq -s '.[0] * .[1]' "$TMP/agyX/config/hooks.json" "$AGY_T3/p1/config/hooks.json" > "$TMP/agyX.json" && cp "$TMP/agyX.json" "$TMP/agyX/config/hooks.json"
+bash "$REPO/uninstall.sh" >/dev/null 2>&1
+GROKBOT_ANTIGRAVITY_DIRS="$TMP/agyX" bash "$REPO/uninstall.sh" >/dev/null 2>&1
+for f in "$HOME/.gemini/config/hooks.json" "$AGY_T3/p1/config/hooks.json" "$AGY_T3/p2/config/hooks.json" "$TMP/agyY/config/hooks.json" "$TMP/agyX/config/hooks.json"; do
+  ! grep -q 'grokbot-hooks/notify.sh' "$f" || { echo "FAIL: our hook left in $f"; exit 1; }
+done
+[ "$(jq -r '.env.TOKEN, .keep, .["other-hook"].PreInvocation[0].command, (has("grokbot-t3-bridge") | tostring)' "$HOME/.gemini/config/hooks.json" | tr '\n' ' ')" = 'sekret-agy 1 echo hi false ' ] || { echo 'FAIL: uninstall damaged other keys, or left an empty hook name'; exit 1; }
+[ "$(jq -c . "$AGY_T3/p1/config/hooks.json")" = '{}' ] || { echo 'FAIL: uninstall left an empty entry'; exit 1; }
+[ "$(jq -r '.["grokbot-t3-bridge"] as $g | ($g | keys | join(",")), $g.Stop[0].command' "$AGY_T3/p2/config/hooks.json" | tr '\n' ' ')" = 'Stop echo mine ' ] || { echo 'FAIL: uninstall dropped a foreign handler'; exit 1; }
+[ "$(jq -c 'has("keepempty"), has("x")' "$TMP/agyX/config/hooks.json" | tr '\n' ' ')" = 'true true ' ] || { echo 'FAIL: uninstall dropped entries that were empty before'; exit 1; }
+[ "$(jq -c . "$AGY_T3/p3/config/hooks.json")" = '{}' ] || { echo 'FAIL: uninstall left a handler that runs notify.sh under another hook name'; exit 1; }
+printf 'PASS: installer auto-detects Claude config dirs, honours GROKBOT_CLAUDE_DIRS and the config file (env > file), merges Notification/Stop into all Claude config dirs, Codex PermissionRequest, no secrets printed, idempotent, invalid JSON skipped, uninstall; Antigravity hooks.json merge (profile dirs, overrides, idempotent, uninstall)\n'
