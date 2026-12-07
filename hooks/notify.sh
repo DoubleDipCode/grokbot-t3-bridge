@@ -813,12 +813,15 @@ run_bot() {
 # when the provider session had started (the message comes from T3's error item for the run).
 # Once per run id in $STATE/runs; a failed send is retried by later sweeps, three attempts at most; at
 # most 5 sends or T3 lookups per run. The first sweep only records what already failed (baseline), so
-# installing this never replays old failures. A started run whose turn the Stop hook already reported
-# (turn_ended after the run began) is `covered`. The ping is not a turn end: the status file and the
-# dedupe cache stay as they are. GROKBOT_RUN_FAILURES=0 turns this off.
+# installing this never replays old failures. A started run is `covered` (nothing sent) only when the bot
+# already heard about its turn: a Stop hook ended a turn after the run began (turn_ended) AND that Stop was
+# delivered (the dedupe cache's clock, written only after a successful post, is not older than it), or the
+# dead-turn sweep reported a turn that started inside the run (turndead). All times are compared in
+# microseconds. The ping is not a turn end: the status file and the dedupe cache stay as they are.
+# GROKBOT_RUN_FAILURES=0 turns this off.
 sweep_runs() {
   local rows rid tid prov started completed signal wt title project msg
-  local f key n=0 tries rc offset=0 page pages=0 dir baseline= listed=0 kind wk end
+  local f key n=0 tries rc offset=0 page pages=0 dir baseline= listed=0 kind wk end clock td
   [ "${GROKBOT_RUN_FAILURES:-1}" != 0 ] || return 0
   mkdir -p "$STATE" 2>/dev/null || return 0
   dir="$STATE/runs"
@@ -841,14 +844,24 @@ sweep_runs() {
       case "$tries" in *[!0-9]*|'') tries=0 ;; esac
       [ "$tries" -lt 3 ] || continue
       TS="$(date '+%Y-%m-%dT%H:%M:%S%z')"
-      case "$started" in *[!0-9]*) started= ;; esac
+      case "$started" in *[!0-9]*) started= ;; esac    # microseconds since the epoch
+      case "$completed" in *[!0-9]*) completed= ;; esac
       kind=run_failed
       if [ -z "$started" ] || [ "$signal" = 1 ]; then kind=open_failed; fi
       if [ "$kind" = run_failed ] && [ -n "$wt" ]; then
-        # The turn ran and its Stop hook (or an approval ping) already told the bot: do not say it twice.
-        end="$(cat "$STATE/$(state_key "$wt").turn_ended" 2>/dev/null)"
+        wk="$(state_key "$wt")"
+        # The turn ran. Two things mean the bot was already told: a Stop hook that ended a turn after the run
+        # began and was delivered, or a turn_died ping for a turn that began inside the run. turn_ended is
+        # written before the delivery, so it proves nothing alone: the dedupe cache's clock (epoch seconds,
+        # written after a successful post only) must not be older than it.
+        end="$(cat "$STATE/$wk.turn_ended" 2>/dev/null)"
         case "$end" in *[!0-9]*|'') end=0 ;; esac
-        if [ "$end" -ge "$((started * 1000000))" ]; then
+        clock="$("$JQ" -r '.clock | numbers' "$STATE/$wk.json" 2>/dev/null)"
+        case "$clock" in *[!0-9]*|'') clock=-1 ;; esac
+        td="$(cat "$STATE/$wk.turndead" 2>/dev/null)"
+        case "$td" in *[!0-9]*|'') td= ;; esac
+        if { [ "$end" -ge "$started" ] && [ "$clock" -ge "$((end / 1000000))" ]; } ||
+           { [ -n "$td" ] && [ -n "$completed" ] && [ "$td" -ge "$started" ] && [ "$td" -le "$completed" ]; }; then
           echo "$TS sweep run covered thread=$tid run=$rid" >> "$LOG"
           printf 'covered\n' > "$f"
           continue
@@ -893,10 +906,14 @@ sweep_runs() {
       case "$rc" in
         0|2)
           printf '%s\n' "$([ "$rc" = 0 ] && echo sent || echo nowebhook)" > "$f"
-          # The bot knows this turn is over: the dead-turn sweep must not report it a second time.
-          if [ "$rc" = 0 ] && [ -n "$ROOT" ] && has_marker "$ROOT"; then
+          # The bot knows the open turn is over: the dead-turn sweep must not report it a second time. Only a
+          # turn that began before the run ended is meant: a later one is a replacement turn that may die on
+          # its own and keeps its own alert.
+          if [ "$rc" = 0 ] && [ -n "$completed" ] && [ -n "$ROOT" ] && has_marker "$ROOT"; then
             wk="$(state_key "$ROOT")"
-            ! turn_open "$wk" || write_epoch "$STATE/$wk.turndead" "$TURN_START"
+            if turn_open "$wk" && [ "$TURN_START" -le "$completed" ]; then
+              write_epoch "$STATE/$wk.turndead" "$TURN_START"
+            fi
           fi ;;
         *) printf '%s\n' "$((tries + 1))" > "$f.tries" ;;
       esac
@@ -940,9 +957,11 @@ worker() {
   esac
   adopt_pending
   [ -z "$CURRENT" ] || process "$CURRENT" "$HARNESS" "$MESSAGE" "$SESSION_ID" "$TRANSCRIPT_PATH" "$CWD"
+  # Before the stall sweep: a run-failure ping marks the worktree's open turn as reported (turndead), so
+  # the sweep below does not also send turn_died for it in this same run.
+  sweep_runs
   [ ! -f "$MAP" ] || sweep
   sweep_approvals
-  sweep_runs
   sweep_agy_hooks
   atoll_replay
   # Registry upkeep (look up missing thread ids, re-check old rows, prune). Small batches per hook,

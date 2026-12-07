@@ -153,7 +153,12 @@ done
 [ "$(jq -r '.env.TOKEN, .keep, .["other-hook"].PreInvocation[0].command' "$HOME/.gemini/config/hooks.json" | tr '\n' ' ')" = 'sekret-agy 1 echo hi ' ] || { echo 'FAIL: other keys or hooks dropped from hooks.json'; exit 1; }
 [ "$(find "$HOME/.gemini/config" -name 'hooks.json.bak-grokbot-*' | wc -l | tr -d ' ')" = 1 ] || { echo 'FAIL: hooks.json not backed up before the change'; exit 1; }
 [ "$(find "$AGY_T3/p1" -name '*.bak-grokbot-*' | wc -l | tr -d ' ')" = 0 ] || { echo 'FAIL: backup of a file the installer just created'; exit 1; }
-[ "$(jq -r 'keys | join(",")' "$AGY_T3/p3/config/hooks.json")" = theirs ] || { echo 'FAIL: file that already runs the hook was changed'; exit 1; }
+# p3 already runs the Stop handler under another hook name: only the missing PreInvocation is added.
+[ "$(jq -r 'keys | join(",")' "$AGY_T3/p3/config/hooks.json")" = 'grokbot-t3-bridge,theirs' ] || { echo 'FAIL: p3 keys'; exit 1; }
+[ "$(jq -c '.theirs' "$AGY_T3/p3/config/hooks.json")" = '{"Stop":[{"type":"command","command":"/x/.grokbot-hooks/notify.sh antigravity","timeout":15}]}' ] || { echo 'FAIL: existing handler of p3 changed'; exit 1; }
+[ "$(jq -c '.["grokbot-t3-bridge"] | keys' "$AGY_T3/p3/config/hooks.json")" = '["PreInvocation"]' ] || { echo 'FAIL: p3 got a second Stop handler'; exit 1; }
+[ "$(agyc "$AGY_T3/p3/config/hooks.json" PreInvocation)" = "$HOME/.grokbot-hooks/notify.sh antigravity-start" ] || { echo 'FAIL: p3 PreInvocation'; exit 1; }
+[ "$(find "$AGY_T3/p3" -name '*.bak-grokbot-*' | wc -l | tr -d ' ')" = 1 ] || { echo 'FAIL: p3 not backed up before the change'; exit 1; }
 [ "$(cat "$AGY_T3/p4/config/hooks.json")" = '{ broken' ] || { echo 'FAIL: invalid hooks.json modified'; exit 1; }
 # Idempotent: a second run changes nothing and makes no new backup.
 before="$(find "$HOME" -name '*.bak-grokbot-*' | wc -l | tr -d ' ')"
@@ -176,6 +181,32 @@ OUT="$(GROKBOT_ANTIGRAVITY_DIRS="$TMP/agyX:$TMP/nope" bash "$REPO/install.sh" 2>
 printf 'GROKBOT_EXTRA_ANTIGRAVITY_DIRS=%s\n' "$TMP/agyY" > "$HOME/.grokbot-hooks/config"
 bash "$REPO/install.sh" >/dev/null 2>&1
 [ "$(agyc "$TMP/agyY/config/hooks.json" Stop)" = "$HOME/.grokbot-hooks/notify.sh antigravity" ] || { echo 'FAIL: GROKBOT_EXTRA_ANTIGRAVITY_DIRS from config not used'; exit 1; }
+# Each event on its own: a file with one of the two handlers gets the other, nothing else is overwritten.
+mkdir -p "$TMP/z1/config" "$TMP/z2/config" "$TMP/z3/config" "$TMP/z4/config"
+echo '{"grokbot-t3-bridge":{"Stop":[{"type":"command","command":"/h/.grokbot-hooks/notify.sh antigravity","timeout":15}]}}' > "$TMP/z1/config/hooks.json"
+echo '{"custom":{"PreInvocation":[{"type":"command","command":"/h/.grokbot-hooks/notify.sh antigravity-start","timeout":10}]}}' > "$TMP/z2/config/hooks.json"
+echo '{"grokbot-t3-bridge":{"Stop":[{"type":"command","command":"echo mine"}],"Other":[{"type":"command","command":"echo other"}]},"keep":{"x":1}}' > "$TMP/z3/config/hooks.json"
+# antigravity-start under Stop is not a Stop handler: it must not stop the real one from being added.
+echo '{"odd":{"Stop":[{"type":"command","command":"/h/.grokbot-hooks/notify.sh antigravity-start"}]}}' > "$TMP/z4/config/hooks.json"
+Z="$TMP/z1:$TMP/z2:$TMP/z3:$TMP/z4"
+GROKBOT_ANTIGRAVITY_DIRS="$Z" bash "$REPO/install.sh" >/dev/null 2>&1
+[ "$(jq -c '.["grokbot-t3-bridge"] | [(.Stop | length), (.PreInvocation | length)]' "$TMP/z1/config/hooks.json")" = '[1,1]' ] || { echo 'FAIL: Stop-only file did not get PreInvocation (or got a second Stop)'; exit 1; }
+[ "$(agyc "$TMP/z1/config/hooks.json" PreInvocation)" = "$HOME/.grokbot-hooks/notify.sh antigravity-start" ] || { echo 'FAIL: z1 PreInvocation command'; exit 1; }
+[ "$(jq -c '.["grokbot-t3-bridge"] | [(.Stop | length), has("PreInvocation")]' "$TMP/z2/config/hooks.json")" = '[1,false]' ] || { echo 'FAIL: PreInvocation-only file did not get Stop'; exit 1; }
+[ "$(jq -c '.custom.PreInvocation | length' "$TMP/z2/config/hooks.json")" = 1 ] || { echo 'FAIL: z2 existing handler changed'; exit 1; }
+[ "$(jq -r '.["grokbot-t3-bridge"].Stop[] | .command' "$TMP/z3/config/hooks.json" | tr '\n' ' ')" = "echo mine $HOME/.grokbot-hooks/notify.sh antigravity " ] || { echo 'FAIL: foreign Stop handler lost or not first'; exit 1; }
+[ "$(jq -r '.["grokbot-t3-bridge"].Other[0].command, (.["grokbot-t3-bridge"].PreInvocation | length), .keep.x' "$TMP/z3/config/hooks.json" | tr '\n' ' ')" = 'echo other 1 1 ' ] || { echo 'FAIL: z3 other events or keys changed'; exit 1; }
+[ "$(jq -r '.["grokbot-t3-bridge"].Stop[0].command' "$TMP/z4/config/hooks.json")" = "$HOME/.grokbot-hooks/notify.sh antigravity" ] || { echo 'FAIL: antigravity-start counted as a Stop handler'; exit 1; }
+[ "$(find "$TMP"/z[1-4] -name '*.bak-grokbot-*' | wc -l | tr -d ' ')" = 4 ] || { echo 'FAIL: backups for the changed z files'; exit 1; }
+sumz="$(cat "$TMP"/z[1-4]/config/hooks.json | shasum)"
+GROKBOT_ANTIGRAVITY_DIRS="$Z" bash "$REPO/install.sh" >/dev/null 2>&1
+[ "$(cat "$TMP"/z[1-4]/config/hooks.json | shasum)" = "$sumz" ] || { echo 'FAIL: second run changed the per-event files'; exit 1; }
+[ "$(find "$TMP"/z[1-4] -name '*.bak-grokbot-*' | wc -l | tr -d ' ')" = 4 ] || { echo 'FAIL: second run made backups for the per-event files'; exit 1; }
+# A grokbot-t3-bridge entry of the wrong shape is left alone, with a warning.
+echo '{"grokbot-t3-bridge":"x"}' > "$TMP/z4/config/hooks.json"
+OUT="$(GROKBOT_ANTIGRAVITY_DIRS="$TMP/z4" bash "$REPO/install.sh" 2>&1)"
+[ "$(cat "$TMP/z4/config/hooks.json")" = '{"grokbot-t3-bridge":"x"}' ] && case "$OUT" in *"not an object of handler lists"*) ;; *) false ;; esac || { echo 'FAIL: odd grokbot-t3-bridge entry'; exit 1; }
+rm -rf "$TMP"/z[1-4]
 # Uninstall removes ours and only ours: another handler under the same event and other hook names stay.
 jq '.["grokbot-t3-bridge"].Stop += [{type:"command",command:"echo mine"}]' "$AGY_T3/p2/config/hooks.json" > "$TMP/p2.json" && cp "$TMP/p2.json" "$AGY_T3/p2/config/hooks.json"
 echo '{"keepempty":{},"x":{"Stop":[]}}' > "$TMP/agyX/config/hooks.json"

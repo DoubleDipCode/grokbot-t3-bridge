@@ -674,18 +674,21 @@ reg_sql_line() {
 # registry_failed_runs <max age s> [offset]: one line per run that T3 marked failed within the last
 # <max age s> seconds, for threads that are not archived or deleted; oldest first, at most 200 per page,
 # from [offset] on. Fields (REG_US separated): run id, thread id, provider instance, startedAt (epoch
-# seconds, empty when the provider session never opened), completed time (epoch seconds), 1 when T3
+# microseconds, fraction kept; empty when the provider session never opened), completed time (epoch
+# microseconds), 1 when T3
 # recorded a provider-session-open-failure signal for the run, worktree path, thread title, project id,
 # failure message (the run's error item, the open-failure signal first; its message, else its title).
 # Text fields have no line breaks, tabs or separators. Returns 1 when T3's database cannot be read.
 registry_failed_runs() {
   local offset="${2:-0}" done_at
   reg_on || return 1
-  done_at="CAST(strftime('%s', COALESCE(r.completed_at, json_extract(r.payload_json,'\$.completedAt'), r.requested_at)) AS INTEGER)"
+  local done_ts="COALESCE(r.completed_at, json_extract(r.payload_json,'\$.completedAt'), r.requested_at)"
+  # The 48 hour window and the order need whole seconds only; the fields handed out keep the fraction.
+  done_at="CAST(strftime('%s', $done_ts) AS INTEGER)"
   reg_t3_query "SELECT r.run_id, r.thread_id,
       $(reg_sql_line "COALESCE(NULLIF(r.provider_instance_id,''), json_extract(r.payload_json,'\$.providerInstanceId'), r.provider)"),
-      CAST(strftime('%s', json_extract(r.payload_json,'\$.startedAt')) AS INTEGER),
-      $done_at,
+      CAST(ROUND((julianday(json_extract(r.payload_json,'\$.startedAt')) - 2440587.5) * 86400000000) AS INTEGER),
+      CAST(ROUND((julianday($done_ts) - 2440587.5) * 86400000000) AS INTEGER),
       EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.run_id = r.run_id AND i.type = 'error'
         AND i.turn_item_id LIKE '%:signal:provider-session-open-failure'),
       $(reg_sql_line "json_extract(t.payload_json,'\$.worktreePath')"),

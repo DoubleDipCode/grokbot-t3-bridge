@@ -120,12 +120,13 @@ sweep
 count 2
 [ "$(last .bot)" = other ] && [ "$(last .route)" = marker ] && [ "$(last .thread_id)" = t2 ] || fail "marker route: $(tail -n1 "$CALLS")"
 
-# --- 4. A run that started: covered when the Stop hook already reported the turn, else run_failed. ---
+# --- 4. A run that started: covered when a delivered Stop already reported the turn, else run_failed. ---
 mkdir -p "$GROKBOT_STATE_DIR"
 db_thread t3 "$W3"
 db_run run-3 t3 failed 30 5                                # started 30 minutes ago
 db_error run-3 'error:1' 'Model quota exceeded'
 printf '%s\n' "$(( ($(date +%s) - 10 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$W3").turn_ended"   # Stop at minute -10
+printf '{"status":"done","clock":%s}\n' "$(( $(date +%s) - 10 * 60 ))" > "$GROKBOT_STATE_DIR/$(wkey "$W3").json"   # ... and it was delivered
 db_thread t4 "$W4"
 db_run run-4 t4 failed 30 5
 db_error run-4 'error:1' 'Model quota exceeded'
@@ -235,8 +236,9 @@ db_thread t14 "$W9"
 db_run run-14 t14 failed - 2
 db_error run-14 "$SIGNAL" "$MSG"
 printf '%s\n' "$(( ($(date +%s) - 50 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$W9").turn_started"
+printf '%s\tgrokky\n' "$W9" >> "$GROKBOT_HOOKS_DIR/markers.tsv"    # known to the stall sweep, which runs after this one
 sweep
-count 1
+count 1                                                    # the run ping only: no turn_died for the same turn in the same sweep
 [ "$(last .thread_id)" = t14 ] || fail "open turn: $(tail -n1 "$CALLS")"
 [ "$(cat "$GROKBOT_STATE_DIR/$(wkey "$W9").turndead")" = "$(cat "$GROKBOT_STATE_DIR/$(wkey "$W9").turn_started")" ] || fail 'turndead not written for the open turn'
 perl -e 'utime time - 7200, time - 7200, @ARGV' "$W9/.t3-callback"
@@ -261,6 +263,69 @@ db_thread t15 "$TMP/gone-15"; db_brief t15 "$BRIEF"; db_run run-15 t15 failed - 
 sweep
 count 0
 mv "$GROKBOT_HOOKS_DIR/registry-lib.sh.off" "$GROKBOT_HOOKS_DIR/registry-lib.sh"
+
+# --- 13. Covered only by a delivered turn end; turndead only for a turn that began inside the run; microseconds. ---
+: > "$CALLS"
+NOWS="$(date +%s)"; B=$((NOWS - 1800)); C=$((NOWS - 120))      # run start and completion, whole seconds
+iso() { date -u -d "@$1" "+%Y-%m-%dT%H:%M:%S.$2Z"; }
+db_run_at() { # <id> <thread> <started iso or -> <completed iso>
+  local started='null'; [ "$3" = - ] || started="$(sq "$3")"
+  sqlite3 "$GROKBOT_T3_DB" "INSERT INTO orchestration_v2_projection_runs VALUES($(sq "$1"),$(sq "$2"),1,'antigravity',NULL,'failed',$(sq "$4"),$(sq "$4"),
+    json_object('startedAt',$started,'providerInstanceId','antigravity'),'antigravity');"
+}
+# case <name> [turn_ended us or -] [cache clock or -] [turndead us or -] [turn_started us or -]: a marked worktree and its run
+# (started B.5, completed C.5). The run is a started one unless the name ends in open.
+case_wt() {
+  local n="$1" w k
+  w="$(mkwt "c$n")"; printf 'grokky\n' > "$w/.t3-callback"; k="$(wkey "$w")"
+  eval "W_$n=\$w"
+  db_thread "c$n" "$w"
+  if [ "${n%open}" = "$n" ]; then db_run_at "run-c$n" "c$n" "$(iso "$B" 500)" "$(iso "$C" 500)"; else db_run_at "run-c$n" "c$n" - "$(iso "$C" 500)"; fi
+  [ "${2:--}" = - ] || printf '%s\n' "$2" > "$GROKBOT_STATE_DIR/$k.turn_ended"
+  [ "${3:--}" = - ] || printf '{"status":"done","clock":%s}\n' "$3" > "$GROKBOT_STATE_DIR/$k.json"
+  [ "${4:--}" = - ] || printf '%s\n' "$4" > "$GROKBOT_STATE_DIR/$k.turndead"
+  [ "${5:--}" = - ] || printf '%s\n' "$5" > "$GROKBOT_STATE_DIR/$k.turn_started"
+  return 0
+}
+BUS=$((B * 1000000 + 500000)); CUS=$((C * 1000000 + 500000))       # the run's start and completion in microseconds
+case_wt a   $((BUS + 100000)) "$NOWS" - -           # Stop 0.1 s after the start, delivered: covered (same whole second as the start)
+case_wt b   $((BUS - 100000)) "$NOWS" - -           # Stop 0.1 s BEFORE the start, same second: an earlier turn, not covered
+case_wt c   $((BUS + 5000000)) - - -                # Stop after the start, no cache: the POST failed, not covered
+case_wt d   $((BUS + 5000000)) $((B + 4)) - -       # delivery clock older than the Stop (skipped as duplicate): not covered
+case_wt e   $((BUS + 5000000)) $((B + 5)) - -       # delivery clock equal to the Stop's second: covered
+case_wt f   - - $((BUS + 2000000)) -                # turn_died reported a turn that began inside the run: covered
+case_wt g   - - $((BUS - 1000000)) -                # turn_died for a turn before the run: not covered
+case_wt h   - - $((CUS + 100000)) -                 # turn_died for a turn after the run: not covered
+case_wt iopen - - - $((CUS - 100000))               # open turn that began 0.1 s before the run ended: marked reported
+case_wt jopen - - - $((CUS + 100000))               # open turn that began 0.1 s after: a replacement turn, keeps its alert
+sweep; sweep
+ran() { jq -r 'select(.harness == "t3-run") | .thread_id' "$CALLS" | sort | tr '\n' ' '; }
+# (t15 is section 11's run, which had to wait for registry-lib.sh to come back)
+[ "$(ran)" = 'cb cc cd cg ch ciopen cjopen t15 ' ] || fail "sent for: $(ran)"
+for n in a e f; do [ "$(rstate "run-c$n")" = covered ] || fail "run-c$n should be covered: $(rstate "run-c$n")"; done
+for n in b c d g h iopen jopen; do [ "$(rstate "run-c$n")" = sent ] || fail "run-c$n should be sent: $(rstate "run-c$n")"; done
+jq -e 'select(.thread_id == "cb") | .status == "failed run_failed antigravity: (no details)"' "$CALLS" >/dev/null || fail 'run_failed status'
+jq -e 'select(.thread_id == "ciopen") | .status == "failed open_failed antigravity: (no details)"' "$CALLS" >/dev/null || fail 'open_failed status'
+[ "$(cat "$GROKBOT_STATE_DIR/$(wkey "$W_iopen").turndead")" = $((CUS - 100000)) ] || fail 'turndead missing for a turn inside the run'
+[ ! -e "$GROKBOT_STATE_DIR/$(wkey "$W_jopen").turndead" ] || fail 'turndead written for a replacement turn'
+# The replacement turn dies on its own and is still reported.
+printf '%s\tgrokky\n' "$W_jopen" >> "$GROKBOT_HOOKS_DIR/markers.tsv"
+printf '%s\n' "$(( (NOWS - 50 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$W_jopen").turn_started"
+: > "$CALLS"
+sweep
+jq -e 'select(.harness == "sweep" and .worktree == "'"$W_jopen"'" and (.status | test("turn_died")))' "$CALLS" >/dev/null || fail "replacement turn lost its turn_died alert: $(cat "$CALLS")"
+
+# A turn_died ping that was already sent covers a run that failed inside that turn.
+W13k="$(mkwt k)"; printf 'grokky\n' > "$W13k/.t3-callback"; db_thread tk "$W13k"
+printf '%s\n' "$(( (NOWS - 50 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$W13k").turn_started"
+printf '%s\tgrokky\n' "$W13k" >> "$GROKBOT_HOOKS_DIR/markers.tsv"
+: > "$CALLS"
+sweep
+jq -e 'select(.harness == "sweep" and .worktree == "'"$W13k"'" and (.status | test("turn_died")))' "$CALLS" >/dev/null || fail "no turn_died for the open turn: $(cat "$CALLS")"
+db_run_at run-ck tk "$(iso "$((NOWS - 55 * 60))" 100)" "$(iso "$C" 500)"    # started before the turn began, failed after it
+: > "$CALLS"
+sweep
+[ "$(ran)" = '' ] && [ "$(rstate run-ck)" = covered ] || fail "run inside a reported dead turn: $(rstate run-ck) $(cat "$CALLS")"
 
 # --- 12. A new Antigravity profile without hooks is logged once. ---
 export T3CODE_HOME="$TMP/t3"

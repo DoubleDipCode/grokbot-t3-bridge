@@ -105,7 +105,7 @@ done
 #    GROKBOT_ANTIGRAVITY_DIRS (colon separated) replaces that list; GROKBOT_EXTRA_ANTIGRAVITY_DIRS adds to it.
 #    Both can also be set in $DEST/config.
 add_agy_hook() {
-  local file="$1" tmp created=
+  local file="$1" tmp created= need_start need_stop
   if [ ! -f "$file" ]; then
     mkdir -p "$(dirname "$file")" && echo '{}' > "$file" || { echo "  warning: cannot create $file, skipping it" >&2; return; }
     created=1
@@ -115,17 +115,32 @@ add_agy_hook() {
     echo "  warning: $file is not a JSON object, skipping it (fix it and run install.sh again)" >&2
     return
   fi
-  if jq -e '[.. | objects | .command? | strings | select(contains("grokbot-hooks/notify.sh antigravity"))] | length > 0' "$file" >/dev/null; then
+  if ! jq -e '(.["grokbot-t3-bridge"] // {}) | type == "object" and all(.[]; type == "array")' "$file" >/dev/null 2>&1; then
+    echo "  warning: grokbot-t3-bridge in $file is not an object of handler lists, skipping it" >&2
+    return
+  fi
+  # Each event is checked on its own, under every hook name: a file with only one of the two handlers
+  # (an older install, or one added by hand) gets the missing one. The command must end exactly with the
+  # mode, so antigravity-start does not count as antigravity.
+  has_handler() {
+    jq -e --arg ev "$2" --arg re "$3" \
+      '[.[]? | objects | .[$ev]? | arrays | .[] | objects | .command? | strings | select(test($re))] | length > 0' "$1" >/dev/null
+  }
+  has_handler "$file" PreInvocation 'grokbot-hooks/notify\.sh antigravity-start\s*$' && need_start=0 || need_start=1
+  has_handler "$file" Stop 'grokbot-hooks/notify\.sh antigravity\s*$' && need_stop=0 || need_stop=1
+  unset -f has_handler
+  if [ "$need_start$need_stop" = 00 ]; then
     echo "  Antigravity hooks already present in $file, leaving them alone"
     return
   fi
   [ -n "$created" ] || backup "$file"
   tmp="$(mktemp)"
+  # Append to the lists under grokbot-t3-bridge: other handlers and events there, and other keys, stay.
   jq --arg start "$NOTIFY antigravity-start" --arg stop "$NOTIFY antigravity" \
-    '.["grokbot-t3-bridge"] = {
-       PreInvocation: [{type:"command",command:$start,timeout:10}],
-       Stop: [{type:"command",command:$stop,timeout:15}]
-     }' "$file" > "$tmp"
+     --argjson need_start "$need_start" --argjson need_stop "$need_stop" '
+    def add_handler($ev; $h): .["grokbot-t3-bridge"][$ev] = ((.["grokbot-t3-bridge"][$ev] // []) + [$h]);
+    (if $need_start == 1 then add_handler("PreInvocation"; {type:"command",command:$start,timeout:10}) else . end)
+    | (if $need_stop == 1 then add_handler("Stop"; {type:"command",command:$stop,timeout:15}) else . end)' "$file" > "$tmp"
   cat "$tmp" > "$file"   # keep the original file's permissions
   rm -f "$tmp"
   echo "  Added Antigravity hooks to $file"
