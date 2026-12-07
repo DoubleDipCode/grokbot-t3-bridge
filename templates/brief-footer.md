@@ -2,6 +2,8 @@
 
 Append this to every brief a bot sends to T3. Replace `<bot-name>` with the bot's name as used in `set-webhook.sh` (lowercase letters, digits, `-`, `_`).
 
+Use one form only. This footer uses the Atoll form, where the JSON goes in `.atoll`. If you use `.t3-callback` instead, it takes only the bare bot name on one line, with status in `.t3-status`. Never write JSON into `.t3-callback`: the hook keeps only letters, digits, `-` and `_`, so `{"agent":"my-bot"}` becomes the bot name `agentmy-bot` and no ping is sent.
+
 ---
 
 **Callback setup (do this first, before anything else):**
@@ -12,7 +14,7 @@ printf '{"agent":"<bot-name>"}\n' > "$marker"
 printf '%s\n' "$marker" .atoll-status >> "$(git rev-parse --git-common-dir)/info/exclude"
 ```
 
-Run these at the root of this worktree. If you know the issue this work belongs to, add it to the marker: `{"agent":"<bot-name>","issue":"AP-123"}`. The second line keeps the marker and status files out of git. Never commit them.
+Run these at the root of this worktree. If you know the issue this work belongs to, add it to the marker: `{"agent":"<bot-name>","issue":"AP-123"}`. The second line keeps the marker and status files out of git. Never commit them. Write this JSON only to the `.atoll` marker, never to `.t3-callback`.
 
 **Before you end every turn,** overwrite `.atoll-status` at the worktree root. The first line is exactly one of `done`, `needs_input` or `failed`. After that, add a short note:
 
