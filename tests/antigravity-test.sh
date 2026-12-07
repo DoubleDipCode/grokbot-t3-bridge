@@ -175,15 +175,15 @@ e="$(cat "$GROKBOT_STATE_DIR/$KEY.turn_ended")"
 count 1
 [ "$(row status_word)" = done ] || fail "registry after Stop: $(row status_word)"
 # The delivery record for the failed-run sweep: the exact turn end, written only after a successful post.
-[ "$(cat "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent is not the delivered turn end'
+[ "$(cut -d" " -f1 "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent is not the delivered turn end'
 # A failed post and a waiting status (no post) leave it alone.
 touch "$CURL_FAIL"; printf 'failed boom\n' > "$WORK/.t3-status"
 agy antigravity "$(stop_json)"
 rm -f "$CURL_FAIL"
-[ "$(cat "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent moved after a failed post'
+[ "$(cut -d" " -f1 "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent moved after a failed post'
 printf 'waiting for CI\n' > "$WORK/.t3-status"
 agy antigravity "$(stop_json)"
-[ "$(cat "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent moved for a waiting status (nothing sent)'
+[ "$(cut -d" " -f1 "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent moved for a waiting status (nothing sent)'
 count 1
 printf 'done PR #8\n' > "$WORK/.t3-status"
 
@@ -196,6 +196,6 @@ perl -e 'utime time - 7200, time - 7200, @ARGV' "$WORK/.t3-status" "$WORK/.t3-ca
 bash "$REPO/hooks/notify.sh" --sweep
 grep -q 'agy' "$PGREP_ARGS" || fail "pgrep pattern lacks agy: $(cat "$PGREP_ARGS")"
 [ "$(last .status)" = 'stalled 50m turn_died done PR #8' ] || fail "turn_died after an Antigravity start: $(tail -n1 "$CALLS")"
-[ "$(cat "$GROKBOT_STATE_DIR/$KEY.dead_sent")" = "$(cat "$GROKBOT_STATE_DIR/$KEY.turn_started")" ] || fail 'dead_sent not written after a delivered turn_died'
+[ "$(cut -d" " -f1 "$GROKBOT_STATE_DIR/$KEY.dead_sent")" = "$(cat "$GROKBOT_STATE_DIR/$KEY.turn_started")" ] || fail 'dead_sent not written after a delivered turn_died'
 
 echo "PASS: Antigravity hooks (Stop payload, termination note, {} on every exit, PreInvocation first call only, turn_started/turn_ended, agy in the harness check)"

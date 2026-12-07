@@ -610,10 +610,12 @@ if [ "$RC" -eq 0 ]; then
   # Delivery records for sweep_runs, written only after a successful post: the exact turn end (µs) that a
   # turn-end ping reported, and the start of a dead turn whose turn_died ping went out. turn_ended and
   # turndead are written before the post, so they cannot say whether the bot was told.
+  # Each holds "<µs> <thread id>": several threads can share a project's root checkout, so a record only
+  # covers its own thread there.
   if [ -n "$TURN_DEAD" ]; then
-    write_epoch "$STATE/$KEY.dead_sent" "$TURN_START"
+    write_epoch "$STATE/$KEY.dead_sent" "$TURN_START ${THREAD_ID:-}"
   elif [ "$HARNESS" != sweep ] && [ -n "${EVENT_US:-}" ]; then
-    write_epoch "$STATE/$KEY.end_sent" "$EVENT_US"
+    write_epoch "$STATE/$KEY.end_sent" "$EVENT_US ${THREAD_ID:-}"
   fi
   [ "$WORD" != waiting ] || touch "$STATE/$KEY.waiting"
   "$JQ" -n --arg status "$STATUS" --arg transcript "${TRANSCRIPT:-$SAVED_TRANSCRIPT}" --argjson clock "$(date +%s)" \
@@ -793,9 +795,25 @@ sweep_approvals() {
 # that failed before it ran its first command has no marker yet, but its brief names the bot). Never the
 # parent or project routes: too imprecise for "this run failed". Returns 0 (BOT set), 1 (nobody) or 2
 # (the T3 lookup failed: try again later). Sets RUN_LOOKUP=1 when it had to ask T3.
+# <shared>=1 (a thread in the project's root checkout, which other threads share): the thread's own
+# registry row and brief come first, the checkout's marker and markers.tsv entry only after them.
 run_bot() {
-  local wt="$1" tid="$2" rc
+  local wt="$1" tid="$2" shared="${3:-}" rc
   BOT=; ROUTE=; RUN_LOOKUP=
+  if [ "$shared" = 1 ]; then
+    BOT="$(registry_thread_bot "$tid" 2>/dev/null | tr -cd 'a-z0-9_-')"; ROUTE=registry
+    [ -z "$BOT" ] || return 0
+    RUN_LOOKUP=1
+    BOT="$(registry_thread_brief_bot "$tid" </dev/null)"; rc=$?
+    ROUTE=brief
+    [ "$rc" -ne 0 ] || [ -z "$BOT" ] || return 0
+    BOT=; ROUTE=
+    [ "$rc" -ne 2 ] || return 2
+    shared=0
+    run_bot "$wt" "$tid" 0; rc=$?
+    RUN_LOOKUP=1
+    return "$rc"
+  fi
   if [ -n "$wt" ] && [ -d "$wt" ] && has_marker "$wt"; then
     BOT="$(marker_bot "$wt")"; ROUTE=marker
   fi
@@ -830,7 +848,7 @@ run_bot() {
 # GROKBOT_RUN_FAILURES=0 turns this off.
 sweep_runs() {
   local rows rid tid prov started completed signal wt title project msg
-  local f key n=0 tries rc offset=0 page pages=0 dir baseline= listed=0 kind wk end td
+  local f key n=0 tries rc offset=0 page pages=0 dir baseline= listed=0 kind wk end td eth tth
   [ "${GROKBOT_RUN_FAILURES:-1}" != 0 ] || return 0
   mkdir -p "$STATE" 2>/dev/null || return 0
   dir="$STATE/runs"
@@ -843,7 +861,7 @@ sweep_runs() {
     [ -n "$rows" ] || break
     page="$(printf '%s\n' "$rows" | wc -l | tr -d ' ')"
     offset=$((offset + page)); pages=$((pages + 1))
-    while IFS="$REG_US" read -r rid tid prov started completed signal wt title project msg; do
+    while IFS="$REG_US" read -r rid tid prov started completed signal wt title project shared msg; do
       [ -n "$rid" ] && [ -n "$tid" ] || continue
       key="$(state_key "$rid")"
       f="$dir/$key"
@@ -862,10 +880,16 @@ sweep_runs() {
         # The turn ran. Two things mean the bot was already told: a delivered turn-end ping for a turn that
         # ended after the run began (end_sent), or a delivered turn_died ping for a turn that began inside
         # the run (dead_sent). Both are written by process() only after a successful post, in microseconds.
-        end="$(cat "$STATE/$wk.end_sent" 2>/dev/null)"
+        # In a shared root checkout a record covers only the thread it names.
+        end=; eth=; td=; tth=
+        read -r end eth < "$STATE/$wk.end_sent" 2>/dev/null || true
+        read -r td tth < "$STATE/$wk.dead_sent" 2>/dev/null || true
         case "$end" in *[!0-9]*|'') end=-1 ;; esac
-        td="$(cat "$STATE/$wk.dead_sent" 2>/dev/null)"
         case "$td" in *[!0-9]*|'') td= ;; esac
+        if [ "$shared" = 1 ]; then
+          [ "$eth" = "$tid" ] || end=-1
+          [ "$tth" = "$tid" ] || td=
+        fi
         if [ "$end" -ge "$started" ] ||
            { [ -n "$td" ] && [ -n "$completed" ] && [ "$td" -ge "$started" ] && [ "$td" -le "$completed" ]; }; then
           echo "$TS sweep run covered thread=$tid run=$rid" >> "$LOG"
@@ -877,7 +901,7 @@ sweep_runs() {
       [ "$n" -lt 5 ] || { REG_SNAP_ROOT=; return 0; }
       HARNESS=t3-run
       route_reset
-      run_bot "$wt" "$tid"; rc=$?
+      run_bot "$wt" "$tid" "$shared"; rc=$?
       [ -z "$RUN_LOOKUP" ] || n=$((n + 1))
       if [ "$rc" -ne 0 ]; then
         if [ "$rc" -eq 1 ]; then
@@ -915,7 +939,8 @@ sweep_runs() {
           # The bot knows the open turn is over: the dead-turn sweep must not report it a second time. Only a
           # turn that began before the run ended is meant: a later one is a replacement turn that may die on
           # its own and keeps its own alert.
-          if [ "$rc" = 0 ] && [ -n "$completed" ] && [ -n "$ROOT" ] && has_marker "$ROOT"; then
+          # Not in a shared root checkout: its open turn may belong to another thread.
+          if [ "$rc" = 0 ] && [ "$shared" != 1 ] && [ -n "$completed" ] && [ -n "$ROOT" ] && has_marker "$ROOT"; then
             wk="$(state_key "$ROOT")"
             if turn_open "$wk" && [ "$TURN_START" -le "$completed" ]; then
               write_epoch "$STATE/$wk.turndead" "$TURN_START"

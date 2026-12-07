@@ -676,8 +676,9 @@ reg_sql_line() {
 # from [offset] on. Fields (REG_US separated): run id, thread id, provider instance, startedAt (epoch
 # microseconds, fraction kept; empty when the provider session never opened), completed time (epoch
 # microseconds), 1 when T3
-# recorded a provider-session-open-failure signal for the run, worktree path, thread title, project id,
-# failure message (the run's error item, the open-failure signal first; its message, else its title).
+# recorded a provider-session-open-failure signal for the run, worktree path (for a thread in the project's
+# root checkout, which T3 stores with an empty worktreePath, the project's workspace root), thread title,
+# project id, 1 when that path is the shared root checkout, failure message (the run's error item, the open-failure signal first; its message, else its title).
 # Text fields have no line breaks, tabs or separators. Returns 1 when T3's database cannot be read.
 registry_failed_runs() {
   local offset="${2:-0}" done_at
@@ -691,9 +692,11 @@ registry_failed_runs() {
       CAST(ROUND((julianday($done_ts) - 2440587.5) * 86400000000) AS INTEGER),
       EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.run_id = r.run_id AND i.type = 'error'
         AND i.turn_item_id LIKE '%:signal:provider-session-open-failure'),
-      $(reg_sql_line "json_extract(t.payload_json,'\$.worktreePath')"),
+      $(reg_sql_line "COALESCE(NULLIF(json_extract(t.payload_json,'\$.worktreePath'),''),
+          (SELECT p.workspace_root FROM projection_projects p WHERE p.project_id = t.project_id))"),
       $(reg_sql_line "t.title"),
       COALESCE(t.project_id,''),
+      COALESCE(NULLIF(json_extract(t.payload_json,'\$.worktreePath'),''),'') = '',
       $(reg_sql_line "(SELECT COALESCE(NULLIF(json_extract(i.payload_json,'\$.failure.message'),''), json_extract(i.payload_json,'\$.title'))
           FROM orchestration_v2_projection_turn_items i WHERE i.run_id = r.run_id AND i.type = 'error'
           ORDER BY (i.turn_item_id LIKE '%:signal:provider-session-open-failure') DESC, i.ordinal LIMIT 1)")

@@ -39,7 +39,8 @@ sqlite3 "$GROKBOT_T3_DB" "
 CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INT, provider TEXT, provider_thread_id TEXT, status TEXT, requested_at TEXT, completed_at TEXT, payload_json TEXT, provider_instance_id TEXT);
 CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, node_id TEXT, provider_thread_id TEXT, provider_turn_id TEXT, parent_item_id TEXT, ordinal INT, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT, inline_work_output INT);
-CREATE TABLE orchestration_v2_projection_runtime_requests(runtime_request_id TEXT PRIMARY KEY, thread_id TEXT, kind TEXT, status TEXT, created_at TEXT, resolved_at TEXT);"
+CREATE TABLE orchestration_v2_projection_runtime_requests(runtime_request_id TEXT PRIMARY KEY, thread_id TEXT, kind TEXT, status TEXT, created_at TEXT, resolved_at TEXT);
+CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, deleted_at TEXT);"
 
 sq() { printf "'%s'" "${1//\'/\'\'}"; }
 # db_thread <id> <worktree> [archived] [deleted]
@@ -338,5 +339,27 @@ printf '{"grokbot-t3-bridge":{"Stop":[{"type":"command","command":"/h/.grokbot-h
 sweep; sweep
 [ "$(grep -c "antigravity-hooks-missing $T3CODE_HOME/userdata/providers/antigravity/aaa$" "$LOGF")" = 1 ] || fail 'missing hooks not logged exactly once'
 ! grep -q "antigravity-hooks-missing .*/bbb" "$LOGF" || fail 'profile with hooks reported'
+
+# --- 14. A thread in the project's root checkout (T3 stores an empty worktreePath): the project's root is
+# its worktree, the thread's own brief names the bot before the shared checkout's marker, and a delivery
+# record covers only the thread it names. ---
+ROOTW="$(mkwt rootco)"; printf 'other\n' > "$ROOTW/.t3-callback"
+sqlite3 "$GROKBOT_T3_DB" "INSERT INTO projection_projects VALUES('proj-1','P',$(sq "$ROOTW"),NULL);"
+NOWS="$(date +%s)"
+printf '%s r-other\n' "$(( (NOWS - 10 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").end_sent"   # a sibling thread's turn end
+db_thread r1 ''; db_brief r1 "First step: printf 'grokky\\n' > .t3-callback"
+db_run run-r1 r1 failed 30 5; db_error run-r1 'error:1' 'Model quota exceeded'
+: > "$CALLS"
+sweep
+count 1
+[ "$(last .thread_id)" = r1 ] && [ "$(last .bot)" = grokky ] && [ "$(last .route)" = brief ] && [ "$(last .worktree)" = "$ROOTW" ] \
+  || fail "root-checkout run: $(tail -n1 "$CALLS")"
+[ "$(rstate run-r1)" = sent ] || fail "run-r1: $(rstate run-r1)"
+# The same thread's own delivered turn end covers its run.
+printf '%s r2\n' "$(( (NOWS - 10 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").end_sent"
+db_thread r2 ''; db_run run-r2 r2 failed 30 5
+sweep
+count 1
+[ "$(rstate run-r2)" = covered ] || fail "run-r2 should be covered by its own thread's turn end: $(rstate run-r2)"
 
 echo "PASS: failed T3 runs (baseline, open_failed/run_failed, routing by marker/map/registry/brief, once per run, covered by Stop, retries, switches, limits, turndead, missing profile hooks)"
