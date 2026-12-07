@@ -839,6 +839,12 @@ run_bot() {
   fi
 }
 
+# run_window <µs>: the time lies within the current run (between $started and $completed, both µs).
+run_window() {
+  case "$1" in *[!0-9]*|'') return 1 ;; esac
+  [ -n "$started" ] && [ -n "$completed" ] && [ "$1" -ge "$started" ] && [ "$1" -le "$completed" ]
+}
+
 # sweep_runs: T3 marks a run failed when its provider never answers (for example the session did not
 # open: not signed in, quota). No harness ran, so no hook fired and the bot would wait forever. Every
 # failed run of the last 48 hours in an open thread gets one `failed` ping to the thread's bot, so it
@@ -854,7 +860,7 @@ run_bot() {
 # GROKBOT_RUN_FAILURES=0 turns this off.
 sweep_runs() {
   local rows rid tid prov started completed signal wt title project msg
-  local f key n=0 tries rc offset=0 page pages=0 dir baseline= listed=0 kind wk end td eth tth
+  local f key n=0 tries rc offset=0 page pages=0 dir baseline= listed=0 kind wk end td eth tth cd cth
   [ "${GROKBOT_RUN_FAILURES:-1}" != 0 ] || return 0
   mkdir -p "$STATE" 2>/dev/null || return 0
   dir="$STATE/runs"
@@ -887,30 +893,24 @@ sweep_runs() {
         # ended after the run began (end_sent), or a delivered turn_died ping for a turn that began inside
         # the run (dead_sent). Both are written by process() only after a successful post, in microseconds.
         # In a shared root checkout a record covers only the thread it names.
-        end=; eth=; td=; tth=
+        end=; eth=; td=; tth=; cd=; cth=
         if [ "$shared" = 1 ]; then
           # The thread's own records: the checkout's hold only the latest thread that pinged.
           read -r end eth < "$STATE/threads/$(state_key "$tid").end_sent" 2>/dev/null || true
           read -r td tth < "$STATE/threads/$(state_key "$tid").dead_sent" 2>/dev/null || true
-          # A turn_died ping from the stall sweep often knows no thread (it writes the checkout's record
-          # only). Such a record counts when its turn began while this run was live, the same rule that
-          # marks the checkout's open turn as this run's below.
-          if [ -z "$td" ]; then
-            read -r td tth < "$STATE/$wk.dead_sent" 2>/dev/null || true
-            [ -z "$tth" ] || td=
-          fi
+          [ "$eth" = "$tid" ] || end=
+          [ "$tth" = "$tid" ] || td=
+          # And, checked on its own: a turn_died ping from the stall sweep often knows no thread and writes
+          # only the checkout's record. A thread-less one counts when its turn began while this run was live,
+          # the same rule that marks the checkout's open turn as this run's below.
+          read -r cd cth < "$STATE/$wk.dead_sent" 2>/dev/null || true
+          [ -z "$cth" ] || cd=
         else
           read -r end eth < "$STATE/$wk.end_sent" 2>/dev/null || true
           read -r td tth < "$STATE/$wk.dead_sent" 2>/dev/null || true
         fi
         case "$end" in *[!0-9]*|'') end=-1 ;; esac
-        case "$td" in *[!0-9]*|'') td= ;; esac
-        if [ "$shared" = 1 ]; then
-          [ "$eth" = "$tid" ] || end=-1
-          [ -z "$tth" ] || [ "$tth" = "$tid" ] || td=
-        fi
-        if [ "$end" -ge "$started" ] ||
-           { [ -n "$td" ] && [ -n "$completed" ] && [ "$td" -ge "$started" ] && [ "$td" -le "$completed" ]; }; then
+        if [ "$end" -ge "$started" ] || run_window "$td" || run_window "$cd"; then
           echo "$TS sweep run covered thread=$tid run=$rid" >> "$LOG"
           printf 'covered\n' > "$f"
           continue

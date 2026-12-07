@@ -395,4 +395,11 @@ db_thread r7 ''; db_brief r7 "First step: printf 'grokky\\n' > .t3-callback"; db
 [ "$(rstate run-r6)" = covered ] || fail "run-r6 should be covered by the checkout's thread-less turn_died record: $(rstate run-r6)"
 [ "$(rstate run-r7)" = sent ] || fail "run-r7 began after that dead turn and must be sent: $(rstate run-r7)"
 
+# An older per-thread turn_died record does not hide the checkout's newer thread-less one.
+printf '%s r8\n' "$(( (NOWS - 300 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/threads/$(wkey r8).dead_sent"
+printf '%s \n' "$(( (NOWS - 45 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").dead_sent"
+db_thread r8 ''; db_brief r8 "First step: printf 'grokky\\n' > .t3-callback"; db_run run-r8 r8 failed 50 5
+: > "$CALLS"; sweep
+[ "$(rstate run-r8)" = covered ] || fail "run-r8 should be covered by the checkout's newer thread-less record: $(rstate run-r8)"
+
 echo "PASS: failed T3 runs (baseline, open_failed/run_failed, routing by marker/map/registry/brief, once per run, covered by Stop, retries, switches, limits, turndead, missing profile hooks)"
