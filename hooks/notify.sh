@@ -612,10 +612,16 @@ if [ "$RC" -eq 0 ]; then
   # turndead are written before the post, so they cannot say whether the bot was told.
   # Each holds "<µs> <thread id>": several threads can share a project's root checkout, so a record only
   # covers its own thread there.
+  # A copy per thread ($STATE/threads/<sha256 of the thread id>.*) keeps a sibling's later ping in the
+  # same checkout from replacing it.
+  _ds=
   if [ -n "$TURN_DEAD" ]; then
-    write_epoch "$STATE/$KEY.dead_sent" "$TURN_START ${THREAD_ID:-}"
+    _ds=dead_sent; write_epoch "$STATE/$KEY.dead_sent" "$TURN_START ${THREAD_ID:-}"
   elif [ "$HARNESS" != sweep ] && [ -n "${EVENT_US:-}" ]; then
-    write_epoch "$STATE/$KEY.end_sent" "$EVENT_US ${THREAD_ID:-}"
+    _ds=end_sent; write_epoch "$STATE/$KEY.end_sent" "$EVENT_US ${THREAD_ID:-}"
+  fi
+  if [ -n "$_ds" ] && [ -n "${THREAD_ID:-}" ] && mkdir -p "$STATE/threads" 2>/dev/null; then
+    write_epoch "$STATE/threads/$(state_key "$THREAD_ID").$_ds" "$([ "$_ds" = dead_sent ] && echo "$TURN_START" || echo "$EVENT_US") $THREAD_ID"
   fi
   [ "$WORD" != waiting ] || touch "$STATE/$KEY.waiting"
   "$JQ" -n --arg status "$STATUS" --arg transcript "${TRANSCRIPT:-$SAVED_TRANSCRIPT}" --argjson clock "$(date +%s)" \
@@ -882,8 +888,14 @@ sweep_runs() {
         # the run (dead_sent). Both are written by process() only after a successful post, in microseconds.
         # In a shared root checkout a record covers only the thread it names.
         end=; eth=; td=; tth=
-        read -r end eth < "$STATE/$wk.end_sent" 2>/dev/null || true
-        read -r td tth < "$STATE/$wk.dead_sent" 2>/dev/null || true
+        if [ "$shared" = 1 ]; then
+          # The thread's own records: the checkout's hold only the latest thread that pinged.
+          read -r end eth < "$STATE/threads/$(state_key "$tid").end_sent" 2>/dev/null || true
+          read -r td tth < "$STATE/threads/$(state_key "$tid").dead_sent" 2>/dev/null || true
+        else
+          read -r end eth < "$STATE/$wk.end_sent" 2>/dev/null || true
+          read -r td tth < "$STATE/$wk.dead_sent" 2>/dev/null || true
+        fi
         case "$end" in *[!0-9]*|'') end=-1 ;; esac
         case "$td" in *[!0-9]*|'') td= ;; esac
         if [ "$shared" = 1 ]; then
@@ -939,10 +951,12 @@ sweep_runs() {
           # The bot knows the open turn is over: the dead-turn sweep must not report it a second time. Only a
           # turn that began before the run ended is meant: a later one is a replacement turn that may die on
           # its own and keeps its own alert.
-          # Not in a shared root checkout: its open turn may belong to another thread.
-          if [ "$rc" = 0 ] && [ "$shared" != 1 ] && [ -n "$completed" ] && [ -n "$ROOT" ] && has_marker "$ROOT"; then
+          # In a shared root checkout the open turn may belong to another thread: only a turn that began
+          # while this run was live (between its start and its end) is taken as this run's own.
+          if [ "$rc" = 0 ] && [ -n "$completed" ] && [ -n "$ROOT" ] && has_marker "$ROOT"; then
             wk="$(state_key "$ROOT")"
-            if turn_open "$wk" && [ "$TURN_START" -le "$completed" ]; then
+            if turn_open "$wk" && [ "$TURN_START" -le "$completed" ] &&
+               { [ "$shared" != 1 ] || { [ -n "$started" ] && [ "$TURN_START" -ge "$started" ]; }; }; then
               write_epoch "$STATE/$wk.turndead" "$TURN_START"
             fi
           fi ;;
@@ -952,6 +966,8 @@ sweep_runs() {
     [ "$page" -ge 200 ] || break
   done
   REG_SNAP_ROOT=
+  # Per-thread delivery records only matter within the 48 hour window.
+  [ ! -d "$STATE/threads" ] || find "$STATE/threads" -type f -mtime +3 -delete 2>/dev/null
   if [ -n "$baseline" ]; then
     if mv "$dir" "$STATE/runs" 2>/dev/null; then
       echo "$(date '+%Y-%m-%dT%H:%M:%S%z') sweep runs baseline n=$listed" >> "$LOG"

@@ -181,10 +181,17 @@ touch "$CURL_FAIL"; printf 'failed boom\n' > "$WORK/.t3-status"
 agy antigravity "$(stop_json)"
 rm -f "$CURL_FAIL"
 [ "$(cut -d" " -f1 "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent moved after a failed post'
+# With a known thread id the record is also kept per thread (for shared root checkouts).
+printf 'done PR #9\n' > "$WORK/.t3-status"
+T3CODE_THREAD_ID=thr-1 agy antigravity "$(stop_json)"
+TK="$(printf '%s' thr-1 | shasum -a 256 | awk '{print $1}')"
+[ "$(cut -d' ' -f2 "$GROKBOT_STATE_DIR/threads/$TK.end_sent" 2>/dev/null)" = thr-1 ] || fail 'per-thread end_sent missing'
+e="$(cut -d' ' -f1 "$GROKBOT_STATE_DIR/$KEY.end_sent")"
+count 2
 printf 'waiting for CI\n' > "$WORK/.t3-status"
 agy antigravity "$(stop_json)"
 [ "$(cut -d" " -f1 "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent moved for a waiting status (nothing sent)'
-count 1
+count 2
 printf 'done PR #8\n' > "$WORK/.t3-status"
 
 # --- 5. The sweep looks for agy when it decides whether a harness is still alive. ---

@@ -356,10 +356,34 @@ count 1
   || fail "root-checkout run: $(tail -n1 "$CALLS")"
 [ "$(rstate run-r1)" = sent ] || fail "run-r1: $(rstate run-r1)"
 # The same thread's own delivered turn end covers its run.
-printf '%s r2\n' "$(( (NOWS - 10 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").end_sent"
+mkdir -p "$GROKBOT_STATE_DIR/threads"
+printf '%s r2\n' "$(( (NOWS - 10 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/threads/$(wkey r2).end_sent"
 db_thread r2 ''; db_run run-r2 r2 failed 30 5
 sweep
 count 1
 [ "$(rstate run-r2)" = covered ] || fail "run-r2 should be covered by its own thread's turn end: $(rstate run-r2)"
+
+# Siblings in the same root checkout: the thread's own record covers its run, whoever pinged last.
+printf '%s r-other\n' "$(( (NOWS - 8 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").end_sent"
+mkdir -p "$GROKBOT_STATE_DIR/threads"
+printf '%s r3\n' "$(( (NOWS - 10 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/threads/$(wkey r3).end_sent"
+db_thread r3 ''; db_run run-r3 r3 failed 30 5
+: > "$CALLS"; sweep; count 0
+[ "$(rstate run-r3)" = covered ] || fail "run-r3 should be covered by its own per-thread record: $(rstate run-r3)"
+# A shared checkout's open turn that began while the failed run was live is that run's turn: one ping only,
+# no turn_died after it. A turn that began before the run is another thread's and keeps its alert.
+printf '%s\tother\n' "$ROOTW" >> "$GROKBOT_HOOKS_DIR/markers.tsv"
+printf '%s\n' "$(( (NOWS - 60 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").turn_started"
+db_thread r4 ''; db_brief r4 "First step: printf 'grokky\\n' > .t3-callback"; db_run run-r4 r4 failed 50 5
+: > "$CALLS"; sweep
+[ "$(jq -r 'select(.harness == "t3-run") | .thread_id' "$CALLS")" = r4 ] || fail "run-r4 not sent: $(cat "$CALLS")"
+jq -e 'select(.harness == "sweep" and (.status | test("turn_died")))' "$CALLS" >/dev/null || fail "other thread's dead turn lost its alert: $(cat "$CALLS")"
+printf '%s\n' "$(( (NOWS - 48 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").turn_started"   # a new turn inside run-r5
+rm -f "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").turndead"
+db_thread r5 ''; db_brief r5 "First step: printf 'grokky\\n' > .t3-callback"; db_run run-r5 r5 failed 50 5
+: > "$CALLS"; sweep
+[ "$(jq -r 'select(.harness == "t3-run") | .thread_id' "$CALLS")" = r5 ] || fail "run-r5 not sent: $(cat "$CALLS")"
+[ "$(cat "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").turndead")" = "$(cat "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").turn_started")" ] || fail 'shared turn inside the run not marked'
+! jq -e 'select(.harness == "sweep" and (.status | test("turn_died")))' "$CALLS" >/dev/null || fail "turn_died after run_failed for the same turn: $(cat "$CALLS")"
 
 echo "PASS: failed T3 runs (baseline, open_failed/run_failed, routing by marker/map/registry/brief, once per run, covered by Stop, retries, switches, limits, turndead, missing profile hooks)"
