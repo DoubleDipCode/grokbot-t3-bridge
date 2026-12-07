@@ -10,14 +10,17 @@ unset T3CODE_THREAD_ID T3CODE_CLI_PATH GROKBOT_STALL_MINUTES GROKBOT_REGISTRY CL
 export HOME="$TMP/home" T3CODE_HOME="$TMP/t3"
 export GROKBOT_T3_CLI=/nonexistent GROKBOT_T3_DB_LOOKUP=0   # never reach the real T3
 export GROKBOT_HOOKS_DIR="$TMP/hooks" GROKBOT_STATE_DIR="$TMP/state"
-export CALLS="$TMP/calls" PGREP_ARGS="$TMP/pgrep-args"
+export CALLS="$TMP/calls" PGREP_ARGS="$TMP/pgrep-args" CURL_FAIL="$TMP/curl-fail"
 mkdir -p "$TMP/bin" "$HOME" "$GROKBOT_HOOKS_DIR"
 cp "$REPO/hooks/registry-lib.sh" "$GROKBOT_HOOKS_DIR/"
 printf 'GROKBOT_WEBHOOK_URL=http://test.invalid\n' > "$GROKBOT_HOOKS_DIR/one.env"
 cat > "$TMP/bin/curl" <<'STUB'
 #!/bin/bash
 while [ "$#" -gt 0 ]; do
-  if [ "$1" = --data ]; then printf '%s\n' "$2" | jq -c . >> "$CALLS"; break; fi
+  if [ "$1" = --data ]; then
+    [ ! -f "$CURL_FAIL" ] || { printf 500; exit 0; }
+    printf '%s\n' "$2" | jq -c . >> "$CALLS"; break
+  fi
   shift
 done
 printf 200
@@ -158,10 +161,11 @@ grep -q "^$WORK	one$" "$GROKBOT_HOOKS_DIR/markers.tsv" || fail 'turn start did n
 row() { sqlite3 -batch "$GROKBOT_HOOKS_DIR/threads.sqlite" "SELECT $1 FROM threads WHERE worktree='$WORK';"; }
 [ "$(row status_word)" = running ] && [ "$(row harness)" = antigravity ] && [ "$(row session_id)" = conv-1 ] || fail "registry row: $(row status_word) $(row harness) $(row session_id)"
 count 0
-# A missing invocationNum is a start, like the first call.
+# Only a numeric 0 is a start: a missing invocationNum must not move the turn start.
 rm -f "$GROKBOT_STATE_DIR/$KEY.turn_started"
-agy antigravity-start "$(pre_json none)"
-[ -f "$GROKBOT_STATE_DIR/$KEY.turn_started" ] || fail 'no invocationNum: not treated as a start'
+agy antigravity-start "$(pre_json none)" nowait
+[ ! -e "$GROKBOT_STATE_DIR/$KEY.turn_started" ] || fail 'no invocationNum: treated as a start'
+agy antigravity-start "$(pre_json 0)"
 # The Stop after it ends the turn.
 s="$(cat "$GROKBOT_STATE_DIR/$KEY.turn_started")"
 printf 'done PR #8\n' > "$WORK/.t3-status"
@@ -170,6 +174,18 @@ e="$(cat "$GROKBOT_STATE_DIR/$KEY.turn_ended")"
 [ "$e" -ge "$s" ] || fail "turn_ended $e before turn_started $s"
 count 1
 [ "$(row status_word)" = done ] || fail "registry after Stop: $(row status_word)"
+# The delivery record for the failed-run sweep: the exact turn end, written only after a successful post.
+[ "$(cat "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent is not the delivered turn end'
+# A failed post and a waiting status (no post) leave it alone.
+touch "$CURL_FAIL"; printf 'failed boom\n' > "$WORK/.t3-status"
+agy antigravity "$(stop_json)"
+rm -f "$CURL_FAIL"
+[ "$(cat "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent moved after a failed post'
+printf 'waiting for CI\n' > "$WORK/.t3-status"
+agy antigravity "$(stop_json)"
+[ "$(cat "$GROKBOT_STATE_DIR/$KEY.end_sent")" = "$e" ] || fail 'end_sent moved for a waiting status (nothing sent)'
+count 1
+printf 'done PR #8\n' > "$WORK/.t3-status"
 
 # --- 5. The sweep looks for agy when it decides whether a harness is still alive. ---
 agy antigravity-start "$(pre_json 0)"
@@ -180,5 +196,6 @@ perl -e 'utime time - 7200, time - 7200, @ARGV' "$WORK/.t3-status" "$WORK/.t3-ca
 bash "$REPO/hooks/notify.sh" --sweep
 grep -q 'agy' "$PGREP_ARGS" || fail "pgrep pattern lacks agy: $(cat "$PGREP_ARGS")"
 [ "$(last .status)" = 'stalled 50m turn_died done PR #8' ] || fail "turn_died after an Antigravity start: $(tail -n1 "$CALLS")"
+[ "$(cat "$GROKBOT_STATE_DIR/$KEY.dead_sent")" = "$(cat "$GROKBOT_STATE_DIR/$KEY.turn_started")" ] || fail 'dead_sent not written after a delivered turn_died'
 
 echo "PASS: Antigravity hooks (Stop payload, termination note, {} on every exit, PreInvocation first call only, turn_started/turn_ended, agy in the harness check)"

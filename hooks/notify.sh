@@ -20,7 +20,8 @@ case "$HARNESS" in
     INPUT="$(cat 2>/dev/null)"; INPUT_READ=1
     if [ "$HARNESS" = antigravity-start ]; then
       _agy_n="$(printf '%s' "$INPUT" | "$(command -v jq 2>/dev/null || echo /usr/bin/jq)" -r '.invocationNum | numbers' 2>/dev/null)"
-      [ -z "$_agy_n" ] || [ "$_agy_n" = 0 ] || exit 0
+      # Only a numeric 0: a missing or odd value must not move the turn start (and the dead-turn clock).
+      [ "$_agy_n" = 0 ] || exit 0
     fi ;;
 esac
 [ -d "$DIR" ] || exit 0  # not installed
@@ -376,7 +377,7 @@ drop_worktree() {
   tmp="$(mktemp "$DIR/markers.XXXXXX" 2>/dev/null)" || return 1
   awk -F'\t' -v r="$ROOT" '$1!=r' "$MAP" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$MAP" || { rm -f "$tmp"; return 1; }
   ! type reg_mark_removed >/dev/null 2>&1 || ! registry_init || reg_mark_removed "$ROOT"
-  rm -f "$STATE/$KEY".{json,observed,stalled,waiting,git,wm-checked,wm-deferred,turn_started,turn_ended,turndead,transcript}
+  rm -f "$STATE/$KEY".{json,observed,stalled,waiting,git,wm-checked,wm-deferred,turn_started,turn_ended,turndead,transcript,end_sent,dead_sent}
   echo "$TS $BOT worktree_missing dropped ($1) $ROOT" >> "$LOG"
 }
 
@@ -606,6 +607,14 @@ post
 RC=$?
 [ -z "$TURN_DEAD" ] || [ "$RC" -eq 2 ] || registry_mark_stalled "${STATUS#stalled * }"
 if [ "$RC" -eq 0 ]; then
+  # Delivery records for sweep_runs, written only after a successful post: the exact turn end (µs) that a
+  # turn-end ping reported, and the start of a dead turn whose turn_died ping went out. turn_ended and
+  # turndead are written before the post, so they cannot say whether the bot was told.
+  if [ -n "$TURN_DEAD" ]; then
+    write_epoch "$STATE/$KEY.dead_sent" "$TURN_START"
+  elif [ "$HARNESS" != sweep ] && [ -n "${EVENT_US:-}" ]; then
+    write_epoch "$STATE/$KEY.end_sent" "$EVENT_US"
+  fi
   [ "$WORD" != waiting ] || touch "$STATE/$KEY.waiting"
   "$JQ" -n --arg status "$STATUS" --arg transcript "${TRANSCRIPT:-$SAVED_TRANSCRIPT}" --argjson clock "$(date +%s)" \
     '{status:$status,clock:$clock,transcript:$transcript}' > "$CACHE.tmp" && mv -f "$CACHE.tmp" "$CACHE"
@@ -821,7 +830,7 @@ run_bot() {
 # GROKBOT_RUN_FAILURES=0 turns this off.
 sweep_runs() {
   local rows rid tid prov started completed signal wt title project msg
-  local f key n=0 tries rc offset=0 page pages=0 dir baseline= listed=0 kind wk end clock td
+  local f key n=0 tries rc offset=0 page pages=0 dir baseline= listed=0 kind wk end td
   [ "${GROKBOT_RUN_FAILURES:-1}" != 0 ] || return 0
   mkdir -p "$STATE" 2>/dev/null || return 0
   dir="$STATE/runs"
@@ -850,17 +859,14 @@ sweep_runs() {
       if [ -z "$started" ] || [ "$signal" = 1 ]; then kind=open_failed; fi
       if [ "$kind" = run_failed ] && [ -n "$wt" ]; then
         wk="$(state_key "$wt")"
-        # The turn ran. Two things mean the bot was already told: a Stop hook that ended a turn after the run
-        # began and was delivered, or a turn_died ping for a turn that began inside the run. turn_ended is
-        # written before the delivery, so it proves nothing alone: the dedupe cache's clock (epoch seconds,
-        # written after a successful post only) must not be older than it.
-        end="$(cat "$STATE/$wk.turn_ended" 2>/dev/null)"
-        case "$end" in *[!0-9]*|'') end=0 ;; esac
-        clock="$("$JQ" -r '.clock | numbers' "$STATE/$wk.json" 2>/dev/null)"
-        case "$clock" in *[!0-9]*|'') clock=-1 ;; esac
-        td="$(cat "$STATE/$wk.turndead" 2>/dev/null)"
+        # The turn ran. Two things mean the bot was already told: a delivered turn-end ping for a turn that
+        # ended after the run began (end_sent), or a delivered turn_died ping for a turn that began inside
+        # the run (dead_sent). Both are written by process() only after a successful post, in microseconds.
+        end="$(cat "$STATE/$wk.end_sent" 2>/dev/null)"
+        case "$end" in *[!0-9]*|'') end=-1 ;; esac
+        td="$(cat "$STATE/$wk.dead_sent" 2>/dev/null)"
         case "$td" in *[!0-9]*|'') td= ;; esac
-        if { [ "$end" -ge "$started" ] && [ "$clock" -ge "$((end / 1000000))" ]; } ||
+        if [ "$end" -ge "$started" ] ||
            { [ -n "$td" ] && [ -n "$completed" ] && [ "$td" -ge "$started" ] && [ "$td" -le "$completed" ]; }; then
           echo "$TS sweep run covered thread=$tid run=$rid" >> "$LOG"
           printf 'covered\n' > "$f"
