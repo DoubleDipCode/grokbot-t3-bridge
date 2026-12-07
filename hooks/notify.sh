@@ -892,6 +892,13 @@ sweep_runs() {
           # The thread's own records: the checkout's hold only the latest thread that pinged.
           read -r end eth < "$STATE/threads/$(state_key "$tid").end_sent" 2>/dev/null || true
           read -r td tth < "$STATE/threads/$(state_key "$tid").dead_sent" 2>/dev/null || true
+          # A turn_died ping from the stall sweep often knows no thread (it writes the checkout's record
+          # only). Such a record counts when its turn began while this run was live, the same rule that
+          # marks the checkout's open turn as this run's below.
+          if [ -z "$td" ]; then
+            read -r td tth < "$STATE/$wk.dead_sent" 2>/dev/null || true
+            [ -z "$tth" ] || td=
+          fi
         else
           read -r end eth < "$STATE/$wk.end_sent" 2>/dev/null || true
           read -r td tth < "$STATE/$wk.dead_sent" 2>/dev/null || true
@@ -900,7 +907,7 @@ sweep_runs() {
         case "$td" in *[!0-9]*|'') td= ;; esac
         if [ "$shared" = 1 ]; then
           [ "$eth" = "$tid" ] || end=-1
-          [ "$tth" = "$tid" ] || td=
+          [ -z "$tth" ] || [ "$tth" = "$tid" ] || td=
         fi
         if [ "$end" -ge "$started" ] ||
            { [ -n "$td" ] && [ -n "$completed" ] && [ "$td" -ge "$started" ] && [ "$td" -le "$completed" ]; }; then

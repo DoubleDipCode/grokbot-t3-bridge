@@ -386,4 +386,13 @@ db_thread r5 ''; db_brief r5 "First step: printf 'grokky\\n' > .t3-callback"; db
 [ "$(cat "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").turndead")" = "$(cat "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").turn_started")" ] || fail 'shared turn inside the run not marked'
 ! jq -e 'select(.harness == "sweep" and (.status | test("turn_died")))' "$CALLS" >/dev/null || fail "turn_died after run_failed for the same turn: $(cat "$CALLS")"
 
+# A turn_died ping that knew no thread (the checkout's record only) covers a shared run when its turn began
+# while the run was live; one from before the run does not.
+printf '%s \n' "$(( (NOWS - 45 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$(wkey "$ROOTW").dead_sent"
+db_thread r6 ''; db_brief r6 "First step: printf 'grokky\\n' > .t3-callback"; db_run run-r6 r6 failed 50 5
+db_thread r7 ''; db_brief r7 "First step: printf 'grokky\\n' > .t3-callback"; db_run run-r7 r7 failed 40 5
+: > "$CALLS"; sweep
+[ "$(rstate run-r6)" = covered ] || fail "run-r6 should be covered by the checkout's thread-less turn_died record: $(rstate run-r6)"
+[ "$(rstate run-r7)" = sent ] || fail "run-r7 began after that dead turn and must be sent: $(rstate run-r7)"
+
 echo "PASS: failed T3 runs (baseline, open_failed/run_failed, routing by marker/map/registry/brief, once per run, covered by Stop, retries, switches, limits, turndead, missing profile hooks)"
