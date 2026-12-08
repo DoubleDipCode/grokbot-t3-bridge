@@ -74,8 +74,8 @@ with tempfile.TemporaryDirectory(prefix='grokbot-http-') as temp:
             run('git', 'init', '-q', str(work))
             subdir = work / 'src'
             subdir.mkdir()
-            (work / '.grokbot').write_text('test\n')
-            (work / '.grokbot-status').write_text(f'done {label}\n')
+            (work / '.t3-callback').write_text('test\n')
+            (work / '.t3-status').write_text(f'done {label}\n')
             session = f'fake-session-{index}'
             transcript = str(root / 'history with spaces' / 'transcript.jsonl')
             payload = dict(cwd=str(subdir), session_id=session,
@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix='grokbot-http-') as temp:
             assert received.empty()
 
         # Legacy T3 input remains valid; missing fields are empty.
-        (work / '.grokbot-status').write_text('needs_input legacy')
+        (work / '.t3-status').write_text('needs_input legacy')
         invoke('codex', dict(cwd=str(work)))
         body = received.get(timeout=1)
         assert body['session_id'] == body['transcript_path'] == ''
@@ -106,9 +106,9 @@ with tempfile.TemporaryDirectory(prefix='grokbot-http-') as temp:
         assert body['session_id'] == body['transcript_path'] == ''
 
         # Sweeps must not inherit the identity of the current hook invocation.
-        (work / '.grokbot-status').write_text('waiting external event')
+        (work / '.t3-status').write_text('waiting external event')
         other = root / 'plain-claude'
-        (other / '.grokbot-status').write_text('needs_input another task')
+        (other / '.t3-status').write_text('needs_input another task')
         invoke('claude', dict(cwd=str(other), session_id='other-session',
                              transcript_path='/fake/other.jsonl'))
         bodies = [received.get(timeout=1), received.get(timeout=1)]
@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory(prefix='grokbot-http-') as temp:
         assert swept['session_id'] == swept['transcript_path'] == swept['cwd'] == ''
         invoke('--sweep')
         assert received.empty()  # One reminder per unchanged waiting status.
-        (work / '.grokbot-status').write_text('waiting new external event')
+        (work / '.t3-status').write_text('waiting new external event')
         invoke('--sweep')
         swept = received.get(timeout=1)
         assert swept['harness'] == 'sweep'
@@ -138,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix='grokbot-http-') as temp:
                 body = received.get(timeout=1)
                 assert body['status'] == expected and body['harness'] == mode, body
                 assert body['worktree'] == str(work)
-        assert (work / '.grokbot-status').read_text() == 'waiting new external event'
+        assert (work / '.t3-status').read_text() == 'waiting new external event'
         print('PASS: local HTTP, T3/Claude/Codex identity, legacy/null fields, dedupe, sweep isolation, approval pings')
     finally:
         server.shutdown()

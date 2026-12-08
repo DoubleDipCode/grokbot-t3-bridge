@@ -153,6 +153,13 @@ db_run run-5b t5b failed - 2
 sweep
 count 3
 [ "$(rstate run-5b)" = nowebhook ] || fail "nowebhook state: $(rstate run-5b)"
+# A brief that writes only the removed .grokbot marker names no bot, even one with a webhook file.
+db_thread t5c "$W5"; db_brief t5c "First step: printf 'grokky\\n' > .grokbot && printf '%s\\n' .grokbot .grokbot-status >> x"
+db_run run-5c t5c failed - 2
+sweep
+count 3
+[ "$(rstate run-5c)" = noroute ] || fail ".grokbot brief state: $(rstate run-5c)"
+grep -q 'sweep no-route run thread=t5c' "$LOGF" || fail '.grokbot brief: no-route not logged'
 
 # --- 6. markers.tsv, then the registry's row, then a {"agent":..} brief. ---
 printf '%s\tother\n' "$W6" > "$GROKBOT_HOOKS_DIR/markers.tsv"

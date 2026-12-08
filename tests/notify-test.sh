@@ -9,7 +9,7 @@ export GROKBOT_STALE_SECONDS=7200 CALLS="$TMP/calls"
 mkdir -p "$HOME" "$GROKBOT_HOOKS_DIR" "$TMP/bin" "$TMP/work"
 cp "$REPO/hooks/registry-lib.sh" "$GROKBOT_HOOKS_DIR/"
 git -C "$TMP/work" init -q
-printf 'test\n' > "$TMP/work/.grokbot"
+printf 'test\n' > "$TMP/work/.t3-callback"
 printf 'GROKBOT_WEBHOOK_URL=http://test.invalid\n' > "$GROKBOT_HOOKS_DIR/test.env"
 cat > "$TMP/bin/curl" <<'STUB'
 #!/bin/bash
@@ -35,7 +35,7 @@ run() {
   if [ "${1:-}" = sweep ]; then
     bash "$REPO/hooks/notify.sh" --sweep
   else
-    printf '%s' "$1" > "$TMP/work/.grokbot-status"
+    printf '%s' "$1" > "$TMP/work/.t3-status"
     jq -n --arg cwd "$TMP/work" '{cwd:$cwd}' | bash "$REPO/hooks/notify.sh" test
   fi
   for ((i=0; i<300; i++)); do
@@ -68,7 +68,7 @@ run sweep; count 11
 jq -e 'select(.status == "stale waiting on CI")' "$CALLS" >/dev/null
 export GROKBOT_STALE_SECONDS=7200
 run sweep; count 11
-rm "$TMP/work/.grokbot"
+rm "$TMP/work/.t3-callback"
 # GROKBOT_SKIP_WORKTREE_MISSING=1: no ping from sweeps or turn ends, one log line per worktree.
 cp "$GROKBOT_HOOKS_DIR/test.env" "$TMP/test.env.orig"
 printf 'GROKBOT_SKIP_WORKTREE_MISSING=1\n' >> "$GROKBOT_HOOKS_DIR/test.env"
@@ -99,8 +99,8 @@ done
 kill -KILL "$holder"
 wait "$holder" 2>/dev/null || true
 # A leftover lock file is harmless; concurrent workers must send only once.
-printf 'test\n' > "$TMP/work/.grokbot"
-printf 'done concurrent' > "$TMP/work/.grokbot-status"
+printf 'test\n' > "$TMP/work/.t3-callback"
+printf 'done concurrent' > "$TMP/work/.t3-status"
 completed=$(grep -c worker-complete "$GROKBOT_HOOKS_DIR/notify.log")
 target=$((completed + 8))
 for ((i=0; i<8; i++)); do
@@ -116,7 +116,7 @@ count 13
 # the inherited lock until the request ends, even though no cache can be saved.
 export PAUSE_CURL="$TMP/pause"
 mkdir "$PAUSE_CURL"
-printf 'done interrupted' > "$TMP/work/.grokbot-status"
+printf 'done interrupted' > "$TMP/work/.t3-status"
 jq -n --arg cwd "$TMP/work" '{cwd:$cwd}' | bash "$REPO/hooks/notify.sh" test
 for ((i=0; i<300; i++)); do
   [ -f "$PAUSE_CURL/owner" ] && break
@@ -141,8 +141,8 @@ bash "$REPO/hooks/notify.sh" --sweep
 count 15
 
 # ---- Approval prompts: claude-notify and codex-permission --------------------------------
-printf 'test\n' > "$TMP/work/.grokbot"
-printf 'milestone build running' > "$TMP/work/.grokbot-status"
+printf 'test\n' > "$TMP/work/.t3-callback"
+printf 'milestone build running' > "$TMP/work/.t3-status"
 mkdir -p "$TMP/work/sub/dir"
 approve() {   # approve <mode> <json>: waits for the backgrounded ping to finish
   local before i
@@ -184,8 +184,8 @@ for payload in \
 done
 sleep 1
 total 3
-# .grokbot-status is never touched.
-[ "$(cat "$TMP/work/.grokbot-status")" = 'milestone build running' ] || { echo 'FAIL: status file changed'; exit 1; }
+# .t3-status is never touched.
+[ "$(cat "$TMP/work/.t3-status")" = 'milestone build running' ] || { echo 'FAIL: status file changed'; exit 1; }
 # Elicitation counts as input.
 approve claude-notify "$(jq -n --arg cwd "$TMP/work" '{cwd:$cwd,notification_type:"elicitation_dialog",message:"Form open\nline two"}')"
 total 4
@@ -212,10 +212,10 @@ sleep 1
 total 7
 grep -q 'codex-permission no-marker' "$GROKBOT_HOOKS_DIR/notify.log" || { echo 'FAIL: no-marker not logged'; exit 1; }
 # A missing marker for a known worktree still pings through the marker map.
-rm "$TMP/work/.grokbot"
+rm "$TMP/work/.t3-callback"
 approve codex-permission "$(jq -n --arg cwd "$TMP/work" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}')"
 total 8
-printf 'test\n' > "$TMP/work/.grokbot"
+printf 'test\n' > "$TMP/work/.t3-callback"
 
 # ---- Sweep stall fallback ------------------------------------------------------------------
 before_total=$(wc -l < "$CALLS" | tr -d ' ')
@@ -237,7 +237,7 @@ backdate() {
   done
 }
 slug() { printf '%s' "$(cd "$TMP/work" && pwd -P)" | sed 's/[^A-Za-z0-9]/-/g'; }
-printf 'milestone building the thing' > "$TMP/work/.grokbot-status"
+printf 'milestone building the thing' > "$TMP/work/.t3-status"
 # Recent activity (just written files): no stall.
 run sweep; total 0
 # Quiet for longer than the threshold: one ping.
@@ -256,25 +256,25 @@ run sweep; total 2
 mkdir -p "$HOME/.claude-test/projects/$(slug)"
 touch "$HOME/.claude-test/projects/$(slug)/s.jsonl"
 backdate
-printf 'milestone another status' > "$TMP/work/.grokbot-status"; backdate
+printf 'milestone another status' > "$TMP/work/.t3-status"; backdate
 run sweep; total 2
 rm -rf "$HOME/.claude-test"
 run sweep; total 3
 [ "$(last .status)" = 'stalled 45m approval? milestone another status' ] || { echo "FAIL: stall status 2: $(last .status)"; exit 1; }
 # Finished statuses are not stalls, even with an idle harness open.
 for st in 'done PR' 'idle' 'failed x' 'needs_input q'; do
-  printf '%s' "$st" > "$TMP/work/.grokbot-status"; backdate
+  printf '%s' "$st" > "$TMP/work/.t3-status"; backdate
   run sweep
 done
 total 3
 # No harness running in the worktree: the plain stalled ping from the stall watchdog, no "approval?".
 kill "$fake_harness"; wait "$fake_harness" 2>/dev/null || true
-printf 'milestone orphan' > "$TMP/work/.grokbot-status"; backdate
+printf 'milestone orphan' > "$TMP/work/.t3-status"; backdate
 run sweep; total 4
 last .status | grep -q '^stalled [0-9]*m milestone orphan$' || { echo "FAIL: plain stall: $(last .status)"; exit 1; }
 unset GROKBOT_STALL_MINUTES
 
-# ---- File names: .t3-callback/.t3-status, the old .grokbot ones, and both -----------------
+# ---- File names: .t3-callback/.t3-status; the removed .grokbot names are ignored -------------
 rm -rf "$GROKBOT_STATE_DIR" "$GROKBOT_HOOKS_DIR/markers.tsv" "$GROKBOT_HOOKS_DIR"/threads.sqlite*
 : > "$CALLS"
 before_total=0
@@ -282,50 +282,49 @@ cp "$GROKBOT_HOOKS_DIR/test.env" "$GROKBOT_HOOKS_DIR/newbot.env"
 cp "$GROKBOT_HOOKS_DIR/test.env" "$GROKBOT_HOOKS_DIR/oldbot.env"
 N="$TMP/names"
 mkdir -p "$N/sub" && git -C "$N" init -q
-turn_end() { approve claude "$(jq -n --arg cwd "$N" '{cwd:$cwd}')"; }
+turn_end() { approve claude "$(jq -n --arg cwd "${1:-$N}" '{cwd:$cwd}')"; }
 sent() { # <count> <bot> <status> <what>
   total "$1"
   [ "$(last .bot)" = "$2" ] && [ "$(last .status)" = "$3" ] || { echo "FAIL: $4: bot=$(last .bot) status=$(last .status)"; exit 1; }
 }
-# New names only. The hook creates neither file, old or new.
+# Old names only: .grokbot and .grokbot-status are no longer read, so the worktree is unmarked.
+O="$TMP/oldnames"
+mkdir -p "$O" && git -C "$O" init -q
+printf 'oldbot\n' > "$O/.grokbot"
+printf 'done old' > "$O/.grokbot-status"
+turn_end "$O"; total 0
+printf 'done old, new status' > "$O/.t3-status"
+turn_end "$O"; total 0
+grep -q "$O" "$GROKBOT_HOOKS_DIR/markers.tsv" 2>/dev/null && { echo 'FAIL: .grokbot worktree was mapped'; exit 1; }
+# New names only. The hook creates neither file.
 printf 'newbot\n' > "$N/.t3-callback"
 turn_end; sent 1 newbot turn_ended_no_status 'new marker, no status file'
 [ ! -e "$N/.t3-status" ] && [ ! -e "$N/.grokbot-status" ] && [ ! -e "$N/.grokbot" ] || { echo 'FAIL: hook wrote a file'; exit 1; }
 printf 'done new' > "$N/.t3-status"
 turn_end; sent 2 newbot 'done new' 'new names only'
-# Old names only.
-rm "$N/.t3-callback" "$N/.t3-status"
-printf 'oldbot\n' > "$N/.grokbot"
-printf 'done old' > "$N/.grokbot-status"
-turn_end; sent 3 oldbot 'done old' 'old names only'
-[ ! -e "$N/.t3-callback" ] && [ ! -e "$N/.t3-status" ] || { echo 'FAIL: hook wrote a new-name file'; exit 1; }
-# Marker and status fall back to the old name separately.
-printf 'newbot\n' > "$N/.t3-callback"
+# A .grokbot-status next to .t3-callback is ignored: no status file.
+rm "$N/.t3-status"
 printf 'done mixed 1' > "$N/.grokbot-status"
-turn_end; sent 4 newbot 'done mixed 1' 'new marker, old status'
-rm "$N/.t3-callback"
-printf 'done mixed 2' > "$N/.t3-status"
-turn_end; sent 5 oldbot 'done mixed 2' 'old marker, new status'
-# Both present: the new files win, over the Atoll names too.
-printf 'newbot\n' > "$N/.t3-callback"
+turn_end; sent 3 newbot turn_ended_no_status 'new marker, old status ignored'
+rm "$N/.grokbot-status"
+# The new files win over the Atoll names.
 printf 'needs_input new' > "$N/.t3-status"
-turn_end; sent 6 newbot 'needs_input new' 'both: new wins'
+turn_end; sent 4 newbot 'needs_input new' 'new names'
 printf '{"agent":"oldbot"}\n' > "$N/.atoll"
 printf 'done atoll' > "$N/.atoll-status"
-turn_end; sent 7 newbot 'needs_input new' 'new wins over .atoll'
+turn_end; sent 5 newbot 'needs_input new' 'new wins over .atoll'
 rm "$N/.atoll" "$N/.atoll-status"
 # Approval prompts find the new marker from a subdirectory and leave the status files alone.
 approve codex-permission "$(jq -n --arg cwd "$N/sub" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}')"
-sent 8 newbot 'needs_input approval Bash: ls' 'approval, both present'
-rm "$N/.grokbot" "$N/.grokbot-status"
+sent 6 newbot 'needs_input approval Bash: ls' 'approval'
 approve claude-notify "$(jq -n --arg cwd "$N/sub" '{cwd:$cwd,notification_type:"permission_prompt",message:"Claude needs your permission to use Edit"}')"
-sent 9 newbot 'needs_input approval Claude needs your permission to use Edit' 'approval, new names only'
+sent 7 newbot 'needs_input approval Claude needs your permission to use Edit' 'approval, notification'
 [ "$(cat "$N/.t3-status")" = 'needs_input new' ] && [ ! -e "$N/.grokbot-status" ] || { echo 'FAIL: approval touched a status file'; exit 1; }
 # A removed new-name marker is reported through the marker map.
 rm "$N/.t3-callback"
-turn_end; total 10
+turn_end; total 8
 [ "$(last .bot)" = newbot ] && [ "$(last .route)" = map ] || { echo "FAIL: new marker removed: $(tail -n1 "$CALLS")"; exit 1; }
 last .status | grep -q '^worktree_missing ' || { echo "FAIL: new marker removed status: $(last .status)"; exit 1; }
 
-printf 'PASS: .t3-callback/.t3-status (new only, old only, mixed, both, approval, removed marker)\n'
+printf 'PASS: .t3-callback/.t3-status (new names, .grokbot names ignored, .atoll order, approval, removed marker)\n'
 printf 'PASS: approval pings (Claude Notification, Codex PermissionRequest, filtering, no dedupe), stall sweep, inherited lock on worker death, concurrency, abandoned lock, waiting, idle, dedupe, urgent repeats, unknown, milestone, byte identity, stale sweep/reset, missing marker\n'

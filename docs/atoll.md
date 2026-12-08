@@ -46,11 +46,10 @@ The Atoll form can also carry the issue: `.atoll` holds
 `{"agent":"<bot>","issue":"AP-123"}` (`issue` is optional) and `.atoll-status`
 holds the status. When a repository already has a `.atoll/` folder for the Atoll
 CLI, the marker is `.atoll/marker.json`. `atoll agent-event mark <bot> --issue AP-123`
-writes the right file. The old names `.grokbot` and `.grokbot-status` are still
-read during the transition.
+writes the right file.
 
-First match wins: `.t3-callback`, `.atoll`, `.grokbot` for the marker and
-`.t3-status`, `.atoll-status`, `.grokbot-status` for the status. The issue is
+First match wins: `.t3-callback`, `.atoll` for the marker and
+`.t3-status`, `.atoll-status` for the status. The issue is
 always read from the `.atoll` marker, also when `.t3-callback` names the bot.
 
 ## What is sent

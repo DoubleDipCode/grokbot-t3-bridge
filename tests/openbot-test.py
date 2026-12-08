@@ -203,8 +203,8 @@ def main():
             work = root / name
             work.mkdir()
             run('git', 'init', '-q', str(work))
-            (work / '.grokbot').write_text(bot + '\n')
-            (work / '.grokbot-status').write_text(status)
+            (work / '.t3-callback').write_text(bot + '\n')
+            (work / '.t3-status').write_text(status)
             return work
 
         def stop(work, message='Finished'):
@@ -231,13 +231,13 @@ def main():
 
             # 2. 200 (duplicate) counts as delivered, so the same status is not sent again; 401 does not.
             statuses.put(200)
-            (ob / '.grokbot-status').write_text('done second task')
+            (ob / '.t3-status').write_text('done second task')
             stop(ob)
             verify(requests.get(timeout=2))
             stop(ob)
             expect_none('duplicate after 200')
             statuses.put(401)
-            (ob / '.grokbot-status').write_text('done third task')
+            (ob / '.t3-status').write_text('done third task')
             stop(ob)
             verify(requests.get(timeout=2))
             stop(ob)  # not recorded after a 401, so it is tried again
@@ -247,7 +247,7 @@ def main():
             assert 'http=401' in log.read_text()
 
             # 3. 503: exactly one quick retry, same delivery id and body; a 202 on the retry is a success.
-            (ob / '.grokbot-status').write_text('done fourth task')
+            (ob / '.t3-status').write_text('done fourth task')
             statuses.put(503)
             statuses.put(202)
             stop(ob)
@@ -258,7 +258,7 @@ def main():
             stop(ob)
             expect_none('recorded after the retry succeeded')
             # Two 503s: still only one retry, and the failure is not recorded.
-            (ob / '.grokbot-status').write_text('done fifth task')
+            (ob / '.t3-status').write_text('done fifth task')
             statuses.put(503)
             statuses.put(503)
             stop(ob)
@@ -280,7 +280,7 @@ def main():
             assert verify(requests.get(timeout=2))['status'] == 'needs_input approval Bash: ls -la'
 
             # 5. The sweep: a waiting status past GROKBOT_STALE_SECONDS is re-sent as "stale ...".
-            (ob / '.grokbot-status').write_text('waiting for CI')
+            (ob / '.t3-status').write_text('waiting for CI')
             stop(ob)
             expect_none('waiting is not sent at turn end')
             invoke('--sweep', extra={'GROKBOT_STALE_SECONDS': '0'})
@@ -290,7 +290,7 @@ def main():
 
             # 7. Misconfigured bots send nothing: openbot without a secret, and a mode that is not exact.
             write_env('ob', GROKBOT_WEBHOOK_MODE='openbot', GROKBOT_WEBHOOK_URL=base)
-            (ob / '.grokbot-status').write_text('done no secret')
+            (ob / '.t3-status').write_text('done no secret')
             stop(ob)
             expect_none('openbot without a secret')
             assert 'openbot-no-secret' in log.read_text()
@@ -302,7 +302,7 @@ def main():
             (hooks / 'ob.env').write_text(
                 f'export GROKBOT_WEBHOOK_MODE=openbot\nexport GROKBOT_WEBHOOK_URL={shlex.quote(base)}\n'
                 f'export GROKBOT_WEBHOOK_SECRET={shlex.quote(SECRET)}\n')
-            (ob / '.grokbot-status').write_text('done exported secret')
+            (ob / '.t3-status').write_text('done exported secret')
             stop(ob)
             assert verify(requests.get(timeout=2))['status'] == 'done exported secret'
 

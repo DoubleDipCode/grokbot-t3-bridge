@@ -717,7 +717,7 @@ registry_thread_bot() {
 
 # registry_thread_brief_bot <thread id>: the bot named by the thread's first message in T3 (the launch
 # brief), for a thread that failed before it could write its marker. Looks for the brief's marker
-# command, printf '<bot>\n' > .t3-callback (or > .grokbot), else {"agent":"<bot>"}. Prints the bot.
+# command, printf '<bot>\n' > .t3-callback, else {"agent":"<bot>"}. Prints the bot.
 # Returns 1 when the brief names none, 2 when T3 could not be asked.
 registry_thread_brief_bot() {
   local text bot
@@ -731,7 +731,7 @@ registry_thread_brief_bot() {
   [ -n "$text" ] || return 1
   # \x27 and \x22 are the two quote characters.
   bot="$(printf '%s' "$text" | perl -0777 -ne '
-    if (/printf\s+([\x27\x22])([a-z0-9_-]+)\\n\1\s*>\s*[\x27\x22]?\S*?\.(?:t3-callback|grokbot)(?![\w-])/) { print $2 }
+    if (/printf\s+([\x27\x22])([a-z0-9_-]+)\\n\1\s*>\s*[\x27\x22]?\S*?\.t3-callback(?![\w-])/) { print $2 }
     elsif (/\{\s*\\?\x22agent\\?\x22\s*:\s*\\?\x22([a-z0-9_-]+)\\?\x22/) { print $1 }' 2>/dev/null)"
   [ -n "$bot" ] || return 1
   printf '%s' "$bot"

@@ -32,8 +32,6 @@ brief, a prompt, a log or a command line. I will enter them myself in a terminal
      transcript_path, and cwd; never reuse the current session for another worktree.
    - Resolves the git top-level of that directory (falls back to the directory itself).
    - The marker is <toplevel>/.t3-callback and the status file <toplevel>/.t3-status.
-     If either is missing, read its old name instead (.grokbot, .grokbot-status), so
-     bots set up earlier keep working; when both exist, the new one wins.
    - If a marker exists:
      - Reads the bot name from its first line and strips everything except
        a-z, 0-9, "-" and "_".

@@ -39,17 +39,13 @@ thread works on, and the status file `.atoll-status`.
 ## Marker and status files
 
 A bot marks a worktree with `.t3-callback` (one line: the bot name) and the agent
-writes its status to `.t3-status`. During the transition the old names `.grokbot`
-and `.grokbot-status` still work; when both are present, the new file wins. The
-`.atoll` forms above work too. First match wins:
+writes its status to `.t3-status`. The `.atoll` forms above work too. First match
+wins:
 
 | File | Order |
 | --- | --- |
-| Marker | `.t3-callback`, `.atoll`, `.grokbot` |
-| Status | `.t3-status`, `.atoll-status`, `.grokbot-status` |
-
-Run `./install.sh` again before using the new names: an older installed hook does
-not read them.
+| Marker | `.t3-callback`, `.atoll` |
+| Status | `.t3-status`, `.atoll-status` |
 
 ## The problem
 

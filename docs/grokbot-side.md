@@ -37,8 +37,6 @@ Every brief the bot sends with `t3_thread_launch` ends with [templates/brief-foo
 
 2. **Before ending every turn:** overwrite `.t3-status` with `done`, `needs_input` or `failed` on the first line and a note below.
 
-   The old names `.grokbot` and `.grokbot-status` still work during the transition; when both are present, the new file wins. Run `./install.sh` again before briefing the new names: an older installed hook does not read them.
-
 3. **If it needs a decision:** write `needs_input` and end the turn instead of waiting inside T3. Ending the turn is what fires the hook. A thread that sits and waits never calls back.
 
 4. **Writing files:** use the Write/Edit tools, save scripts to a file and run the file, and avoid long shell heredocs. Claude Code's Bash check can stop on a heredoc body that only mentions `rm` ("Dangerous rm operation not ruled out"), even in a full-access thread. See [approval-prompts.md](approval-prompts.md).
@@ -74,7 +72,7 @@ Once the PR is merged and the coding thread has had its final turn, the bot clea
 1. Launch a short cleanup thread in the project root (`workspaceStrategy: {"type": "root"}`), with no marker, and a brief like:
 
    ```text
-   Do not create a marker file (.t3-callback, .atoll or .grokbot). Run:
+   Do not create a marker file (.t3-callback or .atoll). Run:
      git worktree remove <path>        (no --force: stop and report if it is not clean)
      git branch -d <branch>            (lowercase -d: only deletes a merged branch)
    Report what you did and end the turn.
