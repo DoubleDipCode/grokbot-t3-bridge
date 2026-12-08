@@ -38,7 +38,8 @@ if [ ! -f "$SHARED" ]; then
 fi
 
 # 3. CLAUDE.md that still holds its own rules: replace it by the import only when every line is in the shared file.
-IMPORT="@$(printf '%s' "${SHARED/#$HOME/~}")"
+TILDE="~"   # a literal ~ in the replacement is expanded to $HOME by bash 5.2+ (Linux), not by bash 3.2 (macOS)
+IMPORT="@$(printf '%s' "${SHARED/#$HOME/$TILDE}")"
 if [ -f "$CLAUDE" ] && [ ! -L "$CLAUDE" ] && ! grep -qxF "$IMPORT" "$CLAUDE"; then
   missing="$(grep -v '^[[:space:]]*$' "$CLAUDE" | grep -vxFf "$SHARED" || true)"
   if [ -n "$missing" ]; then
