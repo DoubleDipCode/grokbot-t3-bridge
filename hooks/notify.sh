@@ -2,10 +2,28 @@
 # shellcheck disable=SC2016 # Single-quoted expressions are jq programs.
 # Actionable Stop notifications, approval-prompt pings (claude-notify, codex-permission; an unmarked
 # sub-thread is routed to its parent thread's bot), a sweep over T3's pending approvals,
-# turn-start bookkeeping (claude-start, codex-start; sends nothing) and --sweep, which checks saved
-# worktrees for stalls (a dead turn, no harness, or a running harness gone quiet).
+# turn-start bookkeeping (claude-start, codex-start, antigravity-start; sends nothing) and --sweep, which
+# checks saved worktrees for stalls (a dead turn, no harness, or a running harness gone quiet). The sweep
+# also reports T3 runs that failed without any hook firing (sweep_runs).
+# Antigravity (agy) Stop and PreInvocation hooks (antigravity, antigravity-start) must print a JSON object:
+# they print {} and nothing else, on every way out.
 HARNESS="${1:-unknown}"
 DIR="${GROKBOT_HOOKS_DIR:-$HOME/.grokbot-hooks}"
+# Antigravity treats anything but a JSON object on stdout as a failed hook. The EXIT trap is not
+# inherited by the background subshells below, so the object is printed exactly once, by this process.
+# PreInvocation fires before every model call and blocks agy, so after the first call of a turn
+# (invocationNum other than 0) leave at once, before the config is read or any state is touched.
+INPUT_READ=
+case "$HARNESS" in
+  antigravity|antigravity-start)
+    trap 'printf "{}\n"' EXIT
+    INPUT="$(cat 2>/dev/null)"; INPUT_READ=1
+    if [ "$HARNESS" = antigravity-start ]; then
+      _agy_n="$(printf '%s' "$INPUT" | "$(command -v jq 2>/dev/null || echo /usr/bin/jq)" -r '.invocationNum | numbers' 2>/dev/null)"
+      # Only a numeric 0: a missing or odd value must not move the turn start (and the dead-turn clock).
+      [ "$_agy_n" = 0 ] || exit 0
+    fi ;;
+esac
 [ -d "$DIR" ] || exit 0  # not installed
 # Optional local config ($DIR/config, KEY=value lines, parsed and never sourced). Real environment
 # variables win over it. Also read for --sweep under launchd, which has no shell profile.
@@ -97,6 +115,7 @@ if ! type registry_record >/dev/null 2>&1; then
   registry_load_thread() { THREAD_ID=; THREAD_TITLE=; PROJECT_ID=; THREAD_SOURCE=; }
   registry_summary() { SUMMARY_JSON='[]'; SUMMARY_MORE=0; }
   registry_route() { return 1; }; registry_pending_requests() { :; }
+  registry_failed_runs() { return 1; }; registry_thread_bot() { return 1; }; registry_thread_brief_bot() { return 2; }
 fi
 
 # Keep the log bounded: one rotation at about 1 MB. no-marker lines are logged on every
@@ -358,7 +377,7 @@ drop_worktree() {
   tmp="$(mktemp "$DIR/markers.XXXXXX" 2>/dev/null)" || return 1
   awk -F'\t' -v r="$ROOT" '$1!=r' "$MAP" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$MAP" || { rm -f "$tmp"; return 1; }
   ! type reg_mark_removed >/dev/null 2>&1 || ! registry_init || reg_mark_removed "$ROOT"
-  rm -f "$STATE/$KEY".{json,observed,stalled,waiting,git,wm-checked,wm-deferred,turn_started,turn_ended,turndead,transcript}
+  rm -f "$STATE/$KEY".{json,observed,stalled,waiting,git,wm-checked,wm-deferred,turn_started,turn_ended,turndead,transcript,end_sent,dead_sent}
   echo "$TS $BOT worktree_missing dropped ($1) $ROOT" >> "$LOG"
 }
 
@@ -421,7 +440,7 @@ settle_missing() {
 harness_running() {
   local pids result cwd root
   root="$(cd "$1" 2>/dev/null && pwd -P)" || return 2
-  pids="$(pgrep -f '(^|/|[[:space:]])(codex|claude|claude-code|agent-harness)([[:space:]]|$)' 2>/dev/null)"
+  pids="$(pgrep -f '(^|/|[[:space:]])(codex|claude|claude-code|agent-harness|agy)([[:space:]]|$)' 2>/dev/null)"
   result=$?
   [ "$result" -eq 1 ] && return 1
   [ "$result" -eq 0 ] || return 2
@@ -588,6 +607,22 @@ post
 RC=$?
 [ -z "$TURN_DEAD" ] || [ "$RC" -eq 2 ] || registry_mark_stalled "${STATUS#stalled * }"
 if [ "$RC" -eq 0 ]; then
+  # Delivery records for sweep_runs, written only after a successful post: the exact turn end (µs) that a
+  # turn-end ping reported, and the start of a dead turn whose turn_died ping went out. turn_ended and
+  # turndead are written before the post, so they cannot say whether the bot was told.
+  # Each holds "<µs> <thread id>": several threads can share a project's root checkout, so a record only
+  # covers its own thread there.
+  # A copy per thread ($STATE/threads/<sha256 of the thread id>.*) keeps a sibling's later ping in the
+  # same checkout from replacing it.
+  _ds=
+  if [ -n "$TURN_DEAD" ]; then
+    _ds=dead_sent; write_epoch "$STATE/$KEY.dead_sent" "$TURN_START ${THREAD_ID:-}"
+  elif [ "$HARNESS" != sweep ] && [ -n "${EVENT_US:-}" ]; then
+    _ds=end_sent; write_epoch "$STATE/$KEY.end_sent" "$EVENT_US ${THREAD_ID:-}"
+  fi
+  if [ -n "$_ds" ] && [ -n "${THREAD_ID:-}" ] && mkdir -p "$STATE/threads" 2>/dev/null; then
+    write_epoch "$STATE/threads/$(state_key "$THREAD_ID").$_ds" "$([ "$_ds" = dead_sent ] && echo "$TURN_START" || echo "$EVENT_US") $THREAD_ID"
+  fi
   [ "$WORD" != waiting ] || touch "$STATE/$KEY.waiting"
   "$JQ" -n --arg status "$STATUS" --arg transcript "${TRANSCRIPT:-$SAVED_TRANSCRIPT}" --argjson clock "$(date +%s)" \
     '{status:$status,clock:$clock,transcript:$transcript}' > "$CACHE.tmp" && mv -f "$CACHE.tmp" "$CACHE"
@@ -761,10 +796,213 @@ sweep_approvals() {
   REG_SNAP_ROOT=
 }
 
+# run_bot <worktree> <thread id>: sets BOT and ROUTE for a failed run, first match wins: the worktree's
+# marker, markers.tsv, the registry's row for the thread, then the thread's launch brief in T3 (a thread
+# that failed before it ran its first command has no marker yet, but its brief names the bot). Never the
+# parent or project routes: too imprecise for "this run failed". Returns 0 (BOT set), 1 (nobody) or 2
+# (the T3 lookup failed: try again later). Sets RUN_LOOKUP=1 when it had to ask T3.
+# <shared>=1 (a thread in the project's root checkout, which other threads share): the thread's own
+# registry row and brief come first, the checkout's marker and markers.tsv entry only after them.
+run_bot() {
+  local wt="$1" tid="$2" shared="${3:-}" rc
+  BOT=; ROUTE=; RUN_LOOKUP=
+  if [ "$shared" = 1 ]; then
+    BOT="$(registry_thread_bot "$tid" 2>/dev/null | tr -cd 'a-z0-9_-')"; ROUTE=registry
+    [ -z "$BOT" ] || return 0
+    RUN_LOOKUP=1
+    BOT="$(registry_thread_brief_bot "$tid" </dev/null)"; rc=$?
+    ROUTE=brief
+    [ "$rc" -ne 0 ] || [ -z "$BOT" ] || return 0
+    BOT=; ROUTE=
+    [ "$rc" -ne 2 ] || return 2
+    shared=0
+    run_bot "$wt" "$tid" 0; rc=$?
+    RUN_LOOKUP=1
+    return "$rc"
+  fi
+  if [ -n "$wt" ] && [ -d "$wt" ] && has_marker "$wt"; then
+    BOT="$(marker_bot "$wt")"; ROUTE=marker
+  fi
+  if [ -z "$BOT" ] && [ -n "$wt" ]; then
+    BOT="$(awk -F'\t' -v r="$wt" '$1==r {b=$2} END{print b}' "$MAP" 2>/dev/null | tr -cd 'a-z0-9_-')"; ROUTE=map
+  fi
+  if [ -z "$BOT" ]; then
+    BOT="$(registry_thread_bot "$tid" 2>/dev/null | tr -cd 'a-z0-9_-')"; ROUTE=registry
+  fi
+  if [ -z "$BOT" ]; then
+    RUN_LOOKUP=1
+    BOT="$(registry_thread_brief_bot "$tid" </dev/null)"; rc=$?
+    ROUTE=brief
+    [ "$rc" -eq 0 ] && [ -n "$BOT" ] && return 0
+    BOT=; ROUTE=
+    return "$rc"
+  fi
+}
+
+# run_window <µs>: the time lies within the current run (between $started and $completed, both µs).
+run_window() {
+  case "$1" in *[!0-9]*|'') return 1 ;; esac
+  [ -n "$started" ] && [ -n "$completed" ] && [ "$1" -ge "$started" ] && [ "$1" -le "$completed" ]
+}
+
+# sweep_runs: T3 marks a run failed when its provider never answers (for example the session did not
+# open: not signed in, quota). No harness ran, so no hook fired and the bot would wait forever. Every
+# failed run of the last 48 hours in an open thread gets one `failed` ping to the thread's bot, so it
+# can relaunch on another model. Sent as `failed open_failed <provider>: <message>`, or `run_failed`
+# when the provider session had started (the message comes from T3's error item for the run).
+# Once per run id in $STATE/runs; a failed send is retried by later sweeps, three attempts at most; at
+# most 5 sends or T3 lookups per run. The first sweep only records what already failed (baseline), so
+# installing this never replays old failures. A started run is `covered` (nothing sent) only when the bot
+# already heard about its turn: a Stop hook ended a turn after the run began (turn_ended) AND that Stop was
+# delivered (the dedupe cache's clock, written only after a successful post, is not older than it), or the
+# dead-turn sweep reported a turn that started inside the run (turndead). All times are compared in
+# microseconds. The ping is not a turn end: the status file and the dedupe cache stay as they are.
+# GROKBOT_RUN_FAILURES=0 turns this off.
+sweep_runs() {
+  local rows rid tid prov started completed signal wt title project msg
+  local f key n=0 tries rc offset=0 page pages=0 dir baseline= listed=0 kind wk end td eth tth cd cth
+  [ "${GROKBOT_RUN_FAILURES:-1}" != 0 ] || return 0
+  mkdir -p "$STATE" 2>/dev/null || return 0
+  dir="$STATE/runs"
+  if [ ! -d "$dir" ]; then
+    baseline=1; dir="$STATE/runs.baseline.$$"
+    rm -rf "$dir"; mkdir -p "$dir" 2>/dev/null || return 0
+  fi
+  while [ "$pages" -lt 10 ]; do
+    rows="$(registry_failed_runs 172800 "$offset")" || { [ -z "$baseline" ] || rm -rf "$dir"; return 0; }
+    [ -n "$rows" ] || break
+    page="$(printf '%s\n' "$rows" | wc -l | tr -d ' ')"
+    offset=$((offset + page)); pages=$((pages + 1))
+    while IFS="$REG_US" read -r rid tid prov started completed signal wt title project shared msg; do
+      [ -n "$rid" ] && [ -n "$tid" ] || continue
+      key="$(state_key "$rid")"
+      f="$dir/$key"
+      if [ -n "$baseline" ]; then printf 'baseline\n' > "$f"; listed=$((listed + 1)); continue; fi
+      [ ! -f "$f" ] || continue          # once per run: sent, covered, no route or no webhook
+      tries="$(cat "$f.tries" 2>/dev/null)"
+      case "$tries" in *[!0-9]*|'') tries=0 ;; esac
+      [ "$tries" -lt 3 ] || continue
+      TS="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+      case "$started" in *[!0-9]*) started= ;; esac    # microseconds since the epoch
+      case "$completed" in *[!0-9]*) completed= ;; esac
+      kind=run_failed
+      if [ -z "$started" ] || [ "$signal" = 1 ]; then kind=open_failed; fi
+      if [ "$kind" = run_failed ] && [ -n "$wt" ]; then
+        wk="$(state_key "$wt")"
+        # The turn ran. Two things mean the bot was already told: a delivered turn-end ping for a turn that
+        # ended after the run began (end_sent), or a delivered turn_died ping for a turn that began inside
+        # the run (dead_sent). Both are written by process() only after a successful post, in microseconds.
+        # In a shared root checkout a record covers only the thread it names.
+        end=; eth=; td=; tth=; cd=; cth=
+        if [ "$shared" = 1 ]; then
+          # The thread's own records: the checkout's hold only the latest thread that pinged.
+          read -r end eth < "$STATE/threads/$(state_key "$tid").end_sent" 2>/dev/null || true
+          read -r td tth < "$STATE/threads/$(state_key "$tid").dead_sent" 2>/dev/null || true
+          [ "$eth" = "$tid" ] || end=
+          [ "$tth" = "$tid" ] || td=
+          # And, checked on its own: a turn_died ping from the stall sweep often knows no thread and writes
+          # only the checkout's record. A thread-less one counts when its turn began while this run was live,
+          # the same rule that marks the checkout's open turn as this run's below.
+          read -r cd cth < "$STATE/$wk.dead_sent" 2>/dev/null || true
+          [ -z "$cth" ] || cd=
+        else
+          read -r end eth < "$STATE/$wk.end_sent" 2>/dev/null || true
+          read -r td tth < "$STATE/$wk.dead_sent" 2>/dev/null || true
+        fi
+        case "$end" in *[!0-9]*|'') end=-1 ;; esac
+        if [ "$end" -ge "$started" ] || run_window "$td" || run_window "$cd"; then
+          echo "$TS sweep run covered thread=$tid run=$rid" >> "$LOG"
+          printf 'covered\n' > "$f"
+          continue
+        fi
+      fi
+      # Sends and T3 lookups both count: a dead T3 must not keep the sweep lock for minutes.
+      [ "$n" -lt 5 ] || { REG_SNAP_ROOT=; return 0; }
+      HARNESS=t3-run
+      route_reset
+      run_bot "$wt" "$tid" "$shared"; rc=$?
+      [ -z "$RUN_LOOKUP" ] || n=$((n + 1))
+      if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 1 ]; then
+          echo "$TS sweep no-route run thread=$tid run=$rid" >> "$LOG"
+          printf 'noroute\n' > "$f"
+        else
+          echo "$TS sweep route-lookup-failed run thread=$tid run=$rid" >> "$LOG"
+          printf '%s\n' "$((tries + 1))" > "$f.tries"
+        fi
+        continue
+      fi
+      if [ ! -f "$DIR/$BOT.env" ]; then
+        echo "$TS sweep run no-webhook bot=$BOT thread=$tid run=$rid" >> "$LOG"
+        printf 'nowebhook\n' > "$f"
+        continue
+      fi
+      [ -n "$RUN_LOOKUP" ] || n=$((n + 1))
+      prov="$(printf '%s' "$prov" | tr -cd 'A-Za-z0-9._:-' | head -c 60)"
+      msg="$(printf '%s' "$msg" | tr '\000-\037' ' ' | head -c 200)"
+      STATUS="failed $kind ${prov:-unknown}: ${msg:-(no details)}"
+      ROOT="$wt"
+      LAST=; SESSION=; TRANSCRIPT=; SESSION_CWD=
+      BRANCH=; [ -z "$ROOT" ] || BRANCH="$(git -C "$ROOT" branch --show-current 2>/dev/null)"
+      THREAD_ID="$tid"; THREAD_SOURCE=t3db
+      reg_clean "$title" 200 field; THREAD_TITLE="$REG_C"
+      reg_clean "$project" 200; PROJECT_ID="$REG_C"
+      REG_SNAP_ROOT="$ROOT"              # the payload names this thread, whatever the registry row says
+      NO_STALL_MARK=1
+      echo "$TS sweep run route=$ROUTE bot=$BOT branch=$BRANCH status=$(printf '%s' "$STATUS" | head -c 80) thread=$THREAD_ID run=$rid" >> "$LOG"
+      post; rc=$?
+      NO_STALL_MARK=
+      case "$rc" in
+        0|2)
+          printf '%s\n' "$([ "$rc" = 0 ] && echo sent || echo nowebhook)" > "$f"
+          # The bot knows the open turn is over: the dead-turn sweep must not report it a second time. Only a
+          # turn that began before the run ended is meant: a later one is a replacement turn that may die on
+          # its own and keeps its own alert.
+          # In a shared root checkout the open turn may belong to another thread: only a turn that began
+          # while this run was live (between its start and its end) is taken as this run's own.
+          if [ "$rc" = 0 ] && [ -n "$completed" ] && [ -n "$ROOT" ] && has_marker "$ROOT"; then
+            wk="$(state_key "$ROOT")"
+            if turn_open "$wk" && [ "$TURN_START" -le "$completed" ] &&
+               { [ "$shared" != 1 ] || { [ -n "$started" ] && [ "$TURN_START" -ge "$started" ]; }; }; then
+              write_epoch "$STATE/$wk.turndead" "$TURN_START"
+            fi
+          fi ;;
+        *) printf '%s\n' "$((tries + 1))" > "$f.tries" ;;
+      esac
+    done <<< "$rows"
+    [ "$page" -ge 200 ] || break
+  done
+  REG_SNAP_ROOT=
+  # Per-thread delivery records only matter within the 48 hour window.
+  [ ! -d "$STATE/threads" ] || find "$STATE/threads" -type f -mtime +3 -delete 2>/dev/null
+  if [ -n "$baseline" ]; then
+    if mv "$dir" "$STATE/runs" 2>/dev/null; then
+      echo "$(date '+%Y-%m-%dT%H:%M:%S%z') sweep runs baseline n=$listed" >> "$LOG"
+    else
+      rm -rf "$dir"
+    fi
+  fi
+}
+
+# sweep_agy_hooks: T3 gives every Antigravity profile its own hooks.json and never links the user's, so a
+# new profile has no hook until install.sh runs again. Log it once per profile.
+sweep_agy_hooks() {
+  local d key
+  for d in "${T3CODE_HOME:-$HOME/.t3}"/userdata/providers/antigravity/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"
+    ! grep -qsF 'notify.sh antigravity' "$d/config/hooks.json" || continue
+    key="$(state_key "$d")"
+    [ ! -f "$STATE/agy-hooks-missing/$key" ] || continue
+    mkdir -p "$STATE/agy-hooks-missing" 2>/dev/null && : > "$STATE/agy-hooks-missing/$key"
+    echo "$(date '+%Y-%m-%dT%H:%M:%S%z') antigravity-hooks-missing $d" >> "$LOG"
+  done
+}
+
 worker() {
   local mode="$HARNESS"   # process() overwrites HARNESS, so remember whether this is the launchd sweep
   case "$mode" in
-    claude-start|codex-start)
+    claude-start|codex-start|antigravity-start)
       # Bookkeeping only: no sweep, no registry upkeep, so a prompt never waits on more than this.
       START_US="${GROKBOT_HOOK_US:-}"
       start_turn "$CURRENT" "$mode" "$SESSION_ID" "$REG_ENV_THREAD"
@@ -773,8 +1011,12 @@ worker() {
   esac
   adopt_pending
   [ -z "$CURRENT" ] || process "$CURRENT" "$HARNESS" "$MESSAGE" "$SESSION_ID" "$TRANSCRIPT_PATH" "$CWD"
+  # Before the stall sweep: a run-failure ping marks the worktree's open turn as reported (turndead), so
+  # the sweep below does not also send turn_died for it in this same run.
+  sweep_runs
   [ ! -f "$MAP" ] || sweep
   sweep_approvals
+  sweep_agy_hooks
   atoll_replay
   # Registry upkeep (look up missing thread ids, re-check old rows, prune). Small batches per hook,
   # bigger ones for the launchd sweep. Skipped when nothing was ever recorded.
@@ -945,17 +1187,51 @@ hook_turn_end() {
   rm -f "$STATE/pending/$key"
 }
 
+# antigravity_message: the text for last_message of an Antigravity Stop. The transcript is JSONL; the
+# last PLANNER_RESPONSE with text is the agent's final answer. Only the tail is read (a long session's
+# transcript is large, and a cut first line is just skipped). When the turn did not end normally the
+# reason and error follow as one more line, kept inside the 1500 bytes.
+antigravity_message() {
+  local text= reason err note= keep=1500
+  if [ -n "$TRANSCRIPT_PATH" ] && [ -f "$TRANSCRIPT_PATH" ]; then
+    text="$(tail -c 4000000 "$TRANSCRIPT_PATH" 2>/dev/null | tail -n 200 | "$JQ" -rRs '
+      split("\n") | map(fromjson? | select(type == "object" and .type == "PLANNER_RESPONSE"
+        and (.content | type == "string") and (.content | length > 0)) | .content) | last // empty' 2>/dev/null)"
+  fi
+  reason="$(printf '%s' "$INPUT" | "$JQ" -r '.terminationReason | strings' 2>/dev/null | tr -cd 'A-Za-z0-9_' | head -c 60)"
+  case "$reason" in
+    ''|NO_TOOL_CALL|TERMINAL_STEP_TYPE) ;;
+    *)
+      err="$(printf '%s' "$INPUT" | "$JQ" -j '.error | strings' 2>/dev/null | tr '\000-\037' ' ' | head -c 200)"
+      note="[antigravity stop: $reason${err:+: $err}]"
+      keep=$((1500 - $(printf '%s' "$note" | wc -c) - 1)) ;;
+  esac
+  if [ -z "$note" ]; then
+    printf '%s' "$text" | head -c 1500
+  else
+    { [ -z "$text" ] || { printf '%s' "$text" | head -c "$keep"; printf '\n'; }; printf '%s' "$note"; } | head -c 1500
+  fi
+}
+
 CURRENT=
 SESSION_ID=
 TRANSCRIPT_PATH=
 CWD=
 MESSAGE=
 if [ "$HARNESS" != --sweep ]; then
-  INPUT="$(cat 2>/dev/null)"
-  CWD="$(printf '%s' "$INPUT" | "$JQ" -r '.cwd // empty' 2>/dev/null)"
+  [ -n "$INPUT_READ" ] || INPUT="$(cat 2>/dev/null)"
+  case "$HARNESS" in
+    antigravity|antigravity-start)
+      # camelCase fields; cwd first, then the first workspace path.
+      CWD="$(printf '%s' "$INPUT" | "$JQ" -r '[.cwd, .workspacePaths[0]?] | map(strings | select(length > 0)) | .[0] // empty' 2>/dev/null)"
+      SESSION_ID="$(printf '%s' "$INPUT" | "$JQ" -r '.conversationId | strings' 2>/dev/null)"
+      TRANSCRIPT_PATH="$(printf '%s' "$INPUT" | "$JQ" -r '.transcriptPath | strings' 2>/dev/null)" ;;
+    *)
+      CWD="$(printf '%s' "$INPUT" | "$JQ" -r '.cwd // empty' 2>/dev/null)"
+      SESSION_ID="$(printf '%s' "$INPUT" | "$JQ" -r '.session_id | strings' 2>/dev/null)"
+      TRANSCRIPT_PATH="$(printf '%s' "$INPUT" | "$JQ" -r '.transcript_path | strings' 2>/dev/null)" ;;
+  esac
   [ -n "$CWD" ] || CWD="$PWD"
-  SESSION_ID="$(printf '%s' "$INPUT" | "$JQ" -r '.session_id | strings' 2>/dev/null)"
-  TRANSCRIPT_PATH="$(printf '%s' "$INPUT" | "$JQ" -r '.transcript_path | strings' 2>/dev/null)"
   case "$HARNESS" in
     claude-notify|codex-permission)
       # Background everything, including the filtering, so the harness never waits on us.
@@ -963,9 +1239,12 @@ if [ "$HARNESS" != --sweep ]; then
       exit 0 ;;
   esac
   CURRENT="$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null || echo "$CWD")"
-  MESSAGE="$(printf '%s' "$INPUT" | "$JQ" -r '.last_assistant_message // empty' 2>/dev/null | head -c 1500)"
   case "$HARNESS" in
-    claude-start|codex-start) hook_turn_start || exit 0 ;;
+    antigravity) MESSAGE="$(antigravity_message)" ;;
+    *) MESSAGE="$(printf '%s' "$INPUT" | "$JQ" -r '.last_assistant_message // empty' 2>/dev/null | head -c 1500)" ;;
+  esac
+  case "$HARNESS" in
+    claude-start|codex-start|antigravity-start) hook_turn_start || exit 0 ;;
     *) hook_turn_end ;;
   esac
 fi
