@@ -131,6 +131,7 @@ with tempfile.TemporaryDirectory(prefix='grokbot-atoll-') as temp:
         direct.clear()
 
     (work / '.atoll').write_text(json.dumps({'agent': 'test', 'issue': 'AP-12'}))
+    # The removed .grokbot names must be ignored next to the .atoll files.
     (work / '.grokbot').write_text('wrongbot\n')
     (work / '.grokbot-status').write_text('failed old name\n')
 
@@ -292,13 +293,16 @@ with tempfile.TemporaryDirectory(prefix='grokbot-atoll-') as temp:
     turn('failed no identity', session='')
     assert len(direct) == 1 and not atoll_events
 
-    # The old names still work on their own.
+    # The removed .grokbot names do not mark a worktree on their own: the marker map reports the
+    # marker as gone, and .grokbot-status is not read.
     reset()
     (work / '.atoll').unlink()
     (work / '.atoll-status').unlink()
     (work / '.grokbot').write_text('test\n')
     turn('done old names', status_name='.grokbot-status')
-    assert atoll_events[0]['alias'] == 'test' and 'issue' not in atoll_events[0] and atoll_events[0]['status'] == 'done old names'
+    assert not direct and len(atoll_events) == 1, (direct, atoll_events)
+    assert atoll_events[0]['route'] == 'map' and atoll_events[0]['status'].startswith('worktree_missing '), atoll_events[0]
+    (work / '.grokbot').unlink()
 
     # A .atoll folder keeps its marker inside.
     reset()

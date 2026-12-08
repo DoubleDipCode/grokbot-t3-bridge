@@ -75,8 +75,8 @@ new_wt() {
   local wt="$TMP/wt-$1"
   git -C "$M" worktree add -q -b "$1" "$wt" main
   [ -z "${2:-}" ] || git -C "$wt" commit -q --allow-empty -m "work on $1"
-  printf 'test\n' > "$wt/${MARKER_NAME:-.grokbot}"
-  printf 'done %s' "$1" > "$wt/${STATUS_NAME:-.grokbot-status}"
+  printf 'test\n' > "$wt/${MARKER_NAME:-.t3-callback}"
+  printf 'done %s' "$1" > "$wt/${STATUS_NAME:-.t3-status}"
   turn "$wt" "${3:-}"
 }
 remove_wt() { git -C "$M" worktree remove --force "$TMP/wt-$1"; }
@@ -116,8 +116,8 @@ dropped merged 'branch merged merged'
 
 # The same path used again is a live entry again.
 git -C "$M" worktree add -q "$TMP/wt-merged" merged
-printf 'test\n' > "$TMP/wt-merged/.grokbot"
-printf 'done again' > "$TMP/wt-merged/.grokbot-status"
+printf 'test\n' > "$TMP/wt-merged/.t3-callback"
+printf 'done again' > "$TMP/wt-merged/.t3-status"
 turn "$TMP/wt-merged"
 [ "$(state_of merged)" = 'done' ] && [ "$(mapped merged)" = 1 ] || fail "reused path: state $(state_of merged)"
 remove_wt merged; sweep
@@ -193,7 +193,7 @@ pinged ghhang
 # --- 7. Only the marker is gone, the directory stays: today's behaviour. ---
 new_wt kept commit; pr kept MERGED
 reset
-rm "$TMP/wt-kept/.grokbot"
+rm "$TMP/wt-kept/.t3-callback"
 sweep
 expect_sends 1 'directory kept'
 pinged kept
@@ -263,22 +263,17 @@ sweep
 expect_sends 0 'bulk cleanup'
 for i in 1 2 3 4 5 6 7; do dropped "bulk$i" "PR for bulk$i"; done
 
-# --- 9b. The new file names: same rules for removed worktrees and for a removed marker. ---
-export MARKER_NAME=.t3-callback STATUS_NAME=.t3-status
+# --- 9b. The removed .grokbot names: a worktree marked only with them is not tracked. ---
+export MARKER_NAME=.grokbot STATUS_NAME=.grokbot-status
 reset
-new_wt t3merged commit; new_wt t3open commit; new_wt t3kept commit
-jq -s -e 'map(.status) == ["done t3merged","done t3open","done t3kept"] and all(.[]; .bot == "test")' "$CALLS" >/dev/null ||
-  fail "new names: turn ends: $(cat "$CALLS")"
+new_wt oldnames commit
 unset MARKER_NAME STATUS_NAME
-pr t3merged MERGED; pr t3open OPEN; pr t3kept MERGED
-reset
-remove_wt t3merged; remove_wt t3open
-rm "$TMP/wt-t3kept/.t3-callback"
+expect_sends 0 '.grokbot names: turn end'
+[ "$(mapped oldnames)" = 0 ] || fail '.grokbot names: worktree was mapped'
+pr oldnames MERGED
+remove_wt oldnames
 sweep
-expect_sends 2 'new names'
-dropped t3merged 'PR for t3merged'
-pinged t3open
-pinged t3kept
+expect_sends 0 '.grokbot names: removed worktree'
 
 # --- 10. GROKBOT_SKIP_WORKTREE_MISSING=1 stays a full opt-out: nothing checked, nothing sent. ---
 new_wt optout commit

@@ -52,7 +52,7 @@ fixture() { # id worktree title [archived] [settled]
 mkworktree() { # name bot -> creates a git repo with a marker, prints its real path
   mkdir -p "$TMP/$1"
   git -C "$TMP/$1" init -q -b "br-$1"
-  printf '%s\n' "$2" > "$TMP/$1/.grokbot"
+  printf '%s\n' "$2" > "$TMP/$1/.t3-callback"
   printf 'GROKBOT_WEBHOOK_URL=http://test.invalid\n' > "$GROKBOT_HOOKS_DIR/$2.env"
   (cd "$TMP/$1" && pwd -P)
 }
@@ -62,7 +62,7 @@ touch "$GROKBOT_HOOKS_DIR/notify.log"
 hook() { # <harness> <worktree> <status> [env thread id] [extra json]: runs the hook, waits for its worker
   local before i after
   before=$(grep -c worker-complete "$GROKBOT_HOOKS_DIR/notify.log" || true)
-  printf '%s' "$3" > "$2/.grokbot-status"
+  printf '%s' "$3" > "$2/.t3-status"
   jq -n --arg cwd "$2" --arg sid "sess-$RANDOM" '{cwd:$cwd,session_id:$sid,last_assistant_message:"hello"}' |
     env ${4:+T3CODE_THREAD_ID="$4"} bash "$REPO/hooks/notify.sh" "$1"
   for ((i=0; i<500; i++)); do
@@ -105,7 +105,8 @@ for k in event bot harness worktree branch status last_message ended_at cwd sess
 done
 expect "$(last .event)" t3_turn_ended 'event'
 expect "$(REG "SELECT state||'|'||status_word||'|'||thread_id||'|'||thread_source FROM threads WHERE worktree='$W1'")" 'done|done|tid1|env' 'registry row'
-[ "$(stat -f %Lp "$DBX")" = 600 ] || fail "registry file mode $(stat -f %Lp "$DBX")"
+db_mode="$(stat -c %a "$DBX" 2>/dev/null || stat -f %Lp "$DBX")"
+[ "$db_mode" = 600 ] || fail "registry file mode $db_mode"
 
 # ---- 2. A fresh row is not re-checked on every turn (CLI is asked once per 10 minutes) -----------
 n=$(cli_calls)
@@ -336,7 +337,7 @@ expect "$(last .thread_id)" '' 'still down: not in another session approval ping
 git -C "$W1" -c user.name=t -c user.email=t@test.invalid commit -q --allow-empty -m init
 git -C "$W1" worktree add -q "$TMP/linked" -b linked-br
 LW="$(cd "$TMP/linked" && pwd -P)"
-printf 'test\n' > "$LW/.grokbot"
+printf 'test\n' > "$LW/.t3-callback"
 hook claude "$LW" 'idle linked unknowable' linkedT
 expect "$(REG "SELECT thread_id FROM threads WHERE worktree='$LW'")" linkedT 'linked worktree: unchecked env id stored'
 rm -f "$FAKE_T3/DOWN" "$GROKBOT_STATE_DIR/t3cli.fail"
@@ -357,7 +358,7 @@ expect "$(REG "SELECT thread_id FROM threads WHERE worktree='$W1'")" tid1 'workt
 mkdir -p "$TMP/partial"
 cp "$REPO/hooks/notify.sh" "$TMP/partial/"
 before=$(wc -l < "$CALLS" | tr -d ' ')
-printf 'idle partial' > "$W1/.grokbot-status"
+printf 'idle partial' > "$W1/.t3-status"
 jq -n --arg cwd "$W1" '{cwd:$cwd}' | GROKBOT_HOOKS_DIR="$TMP/partial" GROKBOT_STATE_DIR="$TMP/partial/state" bash "$TMP/partial/notify.sh" claude
 cp "$GROKBOT_HOOKS_DIR/test.env" "$TMP/partial/test.env"
 jq -n --arg cwd "$W1" '{cwd:$cwd}' | GROKBOT_HOOKS_DIR="$TMP/partial" GROKBOT_STATE_DIR="$TMP/partial/state" bash "$TMP/partial/notify.sh" claude
@@ -366,16 +367,16 @@ expect "$(last .thread_id)" '' 'partial install: empty thread id'
 expect "$(last '.my_open_threads | length')" 0 'partial install: empty summary'
 [ ! -e "$TMP/partial/threads.sqlite" ] || fail 'partial install created a registry'
 
-# ---- 14. New file names: markers.tsv import and rows read .t3-status, else the old name ----------
+# ---- 14. File names: markers.tsv import and rows read .t3-status; .grokbot-status is ignored -----
 WN="$(mkworktree wn test)"
-mv "$WN/.grokbot" "$WN/.t3-callback"
 printf 'needs_input new names' > "$WN/.t3-status"
 printf 'idle old file' > "$WN/.grokbot-status"
+rm -f "$W2/.t3-status"
 printf 'failed old name only' > "$W2/.grokbot-status"
 rm -rf "$DBX"* "$GROKBOT_STATE_DIR"
 printf '%s\ttest\n%s\ttest\n' "$WN" "$W2" > "$GROKBOT_HOOKS_DIR/markers.tsv"
 sweep
 expect "$(REG "SELECT bot||'|'||status_word||'|'||status_note FROM threads WHERE worktree='$WN'")" 'test|needs_input|new names' 'row from new names'
-expect "$(REG "SELECT status_word FROM threads WHERE worktree='$W2'")" failed 'row from old name only'
+expect "$(REG "SELECT bot||'|'||COALESCE(status_word,'')||'|'||COALESCE(status_note,'') FROM threads WHERE worktree='$W2'")" 'test|turn_ended_no_status|' '.grokbot-status ignored'
 
 echo 'PASS: thread registry (env id, db lookup, CLI check/mismatch/down/breaker, fail-soft, approval, summary scope/cap, settled/removed/prune, SQL safety, markers.tsv migration, switches, root checkout threads, partial install, new file names)'

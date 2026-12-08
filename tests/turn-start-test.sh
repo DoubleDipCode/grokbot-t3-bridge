@@ -43,15 +43,15 @@ new_work() {
   export WORK="$TMP/$1"
   mkdir -p "$WORK/sub"
   WORK="$(cd "$WORK" && pwd -P)"
-  [ "${2:-}" = nomarker ] || printf 'one\n' > "$WORK/.grokbot"
+  [ "${2:-}" = nomarker ] || printf 'one\n' > "$WORK/.t3-callback"
   KEY="$(printf '%s' "$WORK" | shasum -a 256 | awk '{print $1}')"
-  rm -f "$WORK/.grokbot-status"
+  rm -f "$WORK/.t3-status"
   ACTIVE=0
 }
 # hook <mode> [status]: runs a hook the way the harness does; waits for the backgrounded worker.
 hook() {
   local mode="$1" before i
-  [ -z "${2:-}" ] || printf '%s' "$2" > "$WORK/.grokbot-status"
+  [ -z "${2:-}" ] || printf '%s' "$2" > "$WORK/.t3-status"
   touch "$LOGF"
   before=$(grep -c worker-complete "$LOGF" || true)
   OUT="$(jq -n --arg cwd "$WORK" --arg tr "${TRANSCRIPT:-}" '{cwd:$cwd,session_id:"sess-1",prompt:"do it"} + (if $tr != "" then {transcript_path:$tr} else {} end)' | bash "$REPO/hooks/notify.sh" "$mode")"
@@ -106,7 +106,7 @@ jq -e 'select(.bot == "one" and .harness == "sweep" and .thread_id == "thread-1a
 [ "$(row status_word)" = stalled ] || fail "registry after ping: $(row status_word)"
 sweep; sweep; count 1                   # once per dead turn
 
-# --- 1b. First turn dies; .grokbot did not exist yet at turn start (T3 worktree, env thread id). ---
+# --- 1b. First turn dies; .t3-callback did not exist yet at turn start (T3 worktree, env thread id). ---
 new_work t1b nomarker
 git init -q --separate-git-dir "$TMP/t1b.gitdir" "$WORK"
 export T3CODE_THREAD_ID=thread-1b
@@ -115,7 +115,7 @@ unset T3CODE_THREAD_ID
 [ -f "$GROKBOT_STATE_DIR/pending/$KEY" ] || fail 'pending start not recorded'
 [ ! -e "$GROKBOT_STATE_DIR/$KEY.turn_started" ] || fail 'turn_started written without a marker'
 [ ! -f "$GROKBOT_HOOKS_DIR/markers.tsv" ] || fail 'markers.tsv written without a marker'
-printf 'one\n' > "$WORK/.grokbot"                       # the thread's first command
+printf 'one\n' > "$WORK/.t3-callback"                       # the thread's first command
 sweep; count 0                                           # adopted, not old enough
 grep -q "^$WORK	one$" "$GROKBOT_HOOKS_DIR/markers.tsv" || fail 'sweep did not adopt the worktree'
 [ "$(row status_word)" = running ] && [ "$(row thread_id)" = thread-1b ] || fail "adopted row: $(row status_word) $(row thread_id)"
@@ -129,7 +129,7 @@ new_work t1c nomarker
 export T3CODE_THREAD_ID=thread-1c
 hook claude-start '' nowait
 unset T3CODE_THREAD_ID
-printf 'one\n' > "$WORK/.grokbot"
+printf 'one\n' > "$WORK/.t3-callback"
 hook claude 'done PR'; count 1
 [ ! -e "$GROKBOT_STATE_DIR/pending/$KEY" ] || fail 'Stop left the pending start'
 age_tree 120; sweep; count 1
@@ -154,7 +154,7 @@ age_tree 180; set_epoch turn_ended 170
 sweep; count 1
 hook claude-start
 [ "$(row status_word)" = running ] || fail "follow-up turn row: $(row status_word)"
-age_file "$WORK/.grokbot-status" 180
+age_file "$WORK/.t3-status" 180
 set_epoch turn_started 46
 sweep; count 2
 [ "$(last_status)" = "stalled 46m turn_died done PR" ] || fail "status: $(last_status)"
@@ -171,7 +171,7 @@ sweep; count 4
 new_work w3
 hook claude 'waiting CI'; count 0
 hook claude-start
-age_file "$WORK/.grokbot-status" 60
+age_file "$WORK/.t3-status" 60
 set_epoch turn_ended 100; set_epoch turn_started 46
 sweep; count 1
 [ "$(last_status)" = "stalled 46m turn_died waiting CI" ] || fail "status: $(last_status)"
@@ -187,7 +187,7 @@ age_tree 100; set_epoch turn_started 95; set_epoch turn_ended 90
 sweep; count 1
 new_work t4b
 hook claude-start
-age_file "$WORK/.grokbot-status" 5 2>/dev/null || true
+age_file "$WORK/.t3-status" 5 2>/dev/null || true
 set_epoch turn_started 10
 sweep; count 0                                           # young turn, no harness
 hook claude 'done PR'; count 1
@@ -226,7 +226,7 @@ mkdir -p "$TMP/other"; OTHER="$(cd "$TMP/other" && pwd -P)"
 OKEY="$(printf '%s' "$OTHER" | shasum -a 256 | awk '{print $1}')"
 mkdir -p "$GROKBOT_STATE_DIR/pending"
 printf '%s\n%s\n%s\n%s\n%s\n' "$OTHER" "$(( $(now) * 1000000 ))" thread-o claude-start sess-o > "$GROKBOT_STATE_DIR/pending/$OKEY"
-printf 'one\n' > "$OTHER/.grokbot"
+printf 'one\n' > "$OTHER/.t3-callback"
 hook codex 'done PR'
 jq -e 'select(.harness == "codex" and .worktree == "'"$WORK"'")' "$CALLS" >/dev/null || fail "payload harness clobbered: $(cat "$CALLS")"
 [ "$(row harness)" = codex ] || fail "row harness: $(row harness)"
@@ -260,7 +260,7 @@ ACTIVE=1 sweep; count 2
 new_work t5b                                             # alive and busy: nothing
 hook claude 'in_progress build'; count 1
 hook claude-start
-age_file "$WORK/.grokbot-status" 50; set_epoch turn_ended 90; set_epoch turn_started 50; old_clock   # other files are fresh
+age_file "$WORK/.t3-status" 50; set_epoch turn_ended 90; set_epoch turn_started 50; old_clock   # other files are fresh
 ACTIVE=1 sweep; count 1
 new_work t5c                                             # alive, quiet, status done: still skipped
 hook claude 'done PR'; count 1
@@ -282,7 +282,7 @@ ACTIVE=1 sweep; count 1
 new_work t6
 hook claude 'done PR'; count 1
 hook claude-start
-age_file "$WORK/.grokbot-status" 20; set_epoch turn_ended 90; set_epoch turn_started 20
+age_file "$WORK/.t3-status" 20; set_epoch turn_ended 90; set_epoch turn_started 20
 sweep; count 1
 GROKBOT_STALL_MINUTES=10 sweep; count 2
 [ "$(last_status)" = "stalled 20m turn_died done PR" ] || fail "status: $(last_status)"
@@ -310,7 +310,7 @@ set_epoch turn_started 50
 sweep; count 1
 [ "$(last_status)" = "stalled 50m turn_died no_status" ] || fail "new names: status: $(last_status)"
 
-# --- 8b. Both status files: a dead turn's quiet time and text come from .t3-status. ---
+# --- 8b. A dead turn's quiet time and text come from .t3-status; the removed .grokbot-status is ignored. ---
 new_work t8b nomarker
 printf 'one\n' > "$WORK/.t3-callback"
 printf 'done new' > "$WORK/.t3-status"
@@ -325,7 +325,7 @@ age_file "$WORK/.grokbot-status" 1; age_file "$WORK/.t3-status" 46
 sweep; count 2                                           # the old file is fresh and ignored
 [ "$(last_status)" = "stalled 46m turn_died done new" ] || fail "both: dead turn status: $(last_status)"
 
-# --- 8c. While a turn runs, only a rewrite of the status file that is read replaces `running`. ---
+# --- 8c. While a turn runs, only a rewrite of .t3-status replaces `running`; .grokbot-status does not. ---
 new_work t8c nomarker
 printf 'one\n' > "$WORK/.t3-callback"
 printf 'done PR' > "$WORK/.t3-status"

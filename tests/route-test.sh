@@ -77,7 +77,7 @@ else
 fi
 
 # The orchestrator (marked, bot orcy) and two builders it delegated; a grandchild; strangers.
-WP="$(mkwt parent)"; printf 'orcy\n' > "$WP/.grokbot"
+WP="$(mkwt parent)"; printf 'orcy\n' > "$WP/.t3-callback"
 WA="$(mkwt builder-a)"; WB="$(mkwt builder-b)"; WG="$(mkwt grandchild)"; WU="$(mkwt user-thread)"; WX="$(mkwt lone-agent)"; WN="$(mkwt not-t3)"
 db_thread parent proj-1 'Orchestrator' "$WP" -
 db_thread builder-a proj-1 'Builder A: permissions' "$WA" parent
@@ -118,7 +118,7 @@ count 1
 [ "$(last .thread_id)" = builder-a ] || fail "thread_id is the blocked thread: $(last .thread_id)"
 [ "$(last .worktree)" = "$WA" ] || fail "worktree: $(last .worktree)"
 case "$(last .status)" in 'needs_input approval '*) ;; *) fail "status: $(last .status)" ;; esac
-[ ! -f "$WA/.grokbot" ] || fail 'the routed worktree must stay marker-less'
+[ ! -f "$WA/.t3-callback" ] && [ ! -f "$WA/.grokbot" ] || fail 'the routed worktree must stay marker-less'
 [ ! -f "$GROKBOT_HOOKS_DIR/threads.sqlite" ] || [ "$(sqlite3 "$GROKBOT_HOOKS_DIR/threads.sqlite" "SELECT count(*) FROM threads WHERE worktree='$WA'")" = 0 ] || fail 'routed worktree got a registry row'
 grep -q "claude-notify route=parent bot=orcy sub=builder-a parent=parent " "$LOGF" || fail 'route not logged'
 
@@ -335,18 +335,20 @@ sweep
 count 0
 mv "$GROKBOT_HOOKS_DIR/registry-lib.sh.off" "$GROKBOT_HOOKS_DIR/registry-lib.sh"
 
-# --- 11. The parent's marker under the new name, alone and next to the old one (new wins). ---
+# --- 11. The parent's .t3-callback names the bot; the removed .grokbot name is ignored. ---
 : > "$CALLS"
-mv "$WP/.grokbot" "$WP/.t3-callback"
 rm "$GROKBOT_HOOKS_DIR/markers.tsv"                      # only the marker file can name the bot
 approve "$WA" builder-a
 count 1
-[ "$(last .bot)" = orcy ] && [ "$(last .route)" = parent ] && [ "$(last .parent_worktree)" = "$WP" ] || fail "new parent marker: $(tail -n1 "$CALLS")"
-printf 'tooly\n' > "$WP/.t3-callback"; printf 'orcy\n' > "$WP/.grokbot"
+[ "$(last .bot)" = orcy ] && [ "$(last .route)" = parent ] && [ "$(last .parent_worktree)" = "$WP" ] || fail "parent marker: $(tail -n1 "$CALLS")"
+printf 'tooly\n' > "$WP/.grokbot"                        # next to .t3-callback: ignored
 approve "$WA" builder-a
 count 2
-[ "$(last .bot)" = tooly ] && [ "$(last .route)" = parent ] || fail "both parent markers: $(tail -n1 "$CALLS")"
-rm "$WP/.t3-callback"
+[ "$(last .bot)" = orcy ] && [ "$(last .route)" = parent ] || fail ".grokbot next to .t3-callback: $(tail -n1 "$CALLS")"
+rm "$WP/.t3-callback"                                    # .grokbot alone does not mark the parent
+approve "$WA" builder-a
+! jq -e 'select(.bot == "tooly")' "$CALLS" >/dev/null || fail ".grokbot alone named the bot: $(cat "$CALLS")"
+rm "$WP/.grokbot"
 
 if [ "${ROUTE_MODE:-}" != openbot ]; then
   ROUTE_MODE=openbot bash "$0" || exit 1

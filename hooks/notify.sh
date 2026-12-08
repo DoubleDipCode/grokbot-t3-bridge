@@ -54,10 +54,10 @@ REG_ENV_THREAD="${T3CODE_THREAD_ID:-}"
 JQ="$(command -v jq 2>/dev/null || echo /usr/bin/jq)"
 
 # Marker and status files, first match wins:
-#   marker: .t3-callback (bot name), .atoll ({"agent":"name","issue":"AP-1"}), .grokbot (old)
-#   status: .t3-status, .atoll-status, .grokbot-status (old)
-# The old names stay readable while bots move over. A worktree whose `.atoll` is a folder (Atoll CLI
-# context) keeps that marker in `.atoll/marker.json`. The Atoll issue always comes from `.atoll`.
+#   marker: .t3-callback (bot name), .atoll ({"agent":"name","issue":"AP-1"})
+#   status: .t3-status, .atoll-status
+# A worktree whose `.atoll` is a folder (Atoll CLI context) keeps that marker in `.atoll/marker.json`.
+# The Atoll issue always comes from `.atoll`.
 atoll_marker_file() {
   if [ -d "$1/.atoll" ]; then
     [ ! -f "$1/.atoll/marker.json" ] || printf '%s' "$1/.atoll/marker.json"
@@ -71,8 +71,6 @@ marker_file() {
   f="$(atoll_marker_file "$1")"
   if [ -n "$f" ] && [ -n "$("$JQ" -r '.agent | strings' "$f" 2>/dev/null)" ]; then
     printf '%s' "$f"
-  elif [ -f "$1/.grokbot" ]; then
-    printf '%s' "$1/.grokbot"
   fi
 }
 has_marker() { [ -n "$(marker_file "$1")" ]; }
@@ -82,7 +80,7 @@ marker_bot() {
   f="$(marker_file "$1")"
   case "$f" in
     '') ;;
-    */.t3-callback|*/.grokbot) head -n1 "$f" 2>/dev/null | tr -cd 'a-z0-9_-' ;;
+    */.t3-callback) head -n1 "$f" 2>/dev/null | tr -cd 'a-z0-9_-' ;;
     *) "$JQ" -r '.agent | strings' "$f" 2>/dev/null | head -n1 | tr -cd 'a-z0-9_-' ;;
   esac
 }
@@ -94,7 +92,7 @@ marker_issue() {
 status_file() {
   if [ -f "$1/.t3-status" ]; then printf '%s' "$1/.t3-status"
   elif [ -f "$1/.atoll-status" ]; then printf '%s' "$1/.atoll-status"
-  else printf '%s' "$1/.grokbot-status"; fi
+  else printf '%s' "$1/.t3-status"; fi
 }
 
 # Atoll (docs/atoll.md). Optional: without atoll-lib.sh next to this script every ping goes direct.
