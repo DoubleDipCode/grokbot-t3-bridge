@@ -68,7 +68,8 @@ write_file() {
   local target="$1" src="$2" mode tmp
   if [ -L "$target" ]; then echo "sync-global-rules: $target is a symlink, not touching it" >&2; log "skip symlink $target"; return 1; fi
   mkdir -p "$(dirname "$target")"
-  mode="$(stat -f %Lp "$target" 2>/dev/null || echo 600)"
+  # GNU stat first: on Linux `stat -f` is filesystem status and prints a block of text, not the mode.
+  mode="$(stat -c %a "$target" 2>/dev/null || stat -f %Lp "$target" 2>/dev/null || echo 600)"
   tmp="$(mktemp "$(dirname "$target")/.$(basename "$target").sync.XXXXXX")"
   cat "$src" > "$tmp"; chmod "$mode" "$tmp"; mv -f "$tmp" "$target"
 }

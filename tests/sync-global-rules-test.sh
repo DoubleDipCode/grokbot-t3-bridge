@@ -53,11 +53,12 @@ while IFS= read -r l; do grep -qxF -- "$l" "$HOME/.codex/AGENTS.md" || fail "AGE
 [ "$(grep -c 'ATOLL:GLOBAL-INSTRUCTIONS:START' "$HOME/.codex/AGENTS.md")" = 1 ] || fail 'Atoll block missing or duplicated'
 
 # Idempotent: second run writes nothing.
+mtimes() { stat -c %Y "$@" 2>/dev/null || stat -f %m "$@"; }   # GNU stat, else BSD
 sum1="$(cat "$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.agents/global-rules.md" | shasum)"
-m1="$(stat -f %m "$HOME/.codex/AGENTS.md" "$HOME/.claude/CLAUDE.md")"
+m1="$(mtimes "$HOME/.codex/AGENTS.md" "$HOME/.claude/CLAUDE.md")"
 sleep 1; bash "$SYNC"; bash "$REPO/scripts/install-global-rules.sh" --no-launchd >/dev/null
 [ "$(cat "$HOME/.claude/CLAUDE.md" "$HOME/.codex/AGENTS.md" "$HOME/.agents/global-rules.md" | shasum)" = "$sum1" ] || fail 'second run changed content'
-[ "$(stat -f %m "$HOME/.codex/AGENTS.md" "$HOME/.claude/CLAUDE.md")" = "$m1" ] || fail 'second run rewrote a file'
+[ "$(mtimes "$HOME/.codex/AGENTS.md" "$HOME/.claude/CLAUDE.md")" = "$m1" ] || fail 'second run rewrote a file'
 [ "$(find "$HOME/.codex" -maxdepth 1 -name "AGENTS.md.bak*" | wc -l | tr -d ' ')" = 1 ] || fail 'second run made another backup'
 
 # Editing the shared file reaches AGENTS.md; the symlinked copy sees it too.
@@ -65,7 +66,7 @@ echo '- New rule.' >> "$HOME/.agents/global-rules.md"; bash "$SYNC"
 grep -qxF -- '- New rule.' "$HOME/.codex-t3/AGENTS.md" || fail 'shared edit did not reach AGENTS.md'
 
 # Atoll installer re-run: it rewrites its block in AGENTS.md; the sync keeps it and passes it on.
-sed -i '' 's/Use the atoll skill\./Use the atoll skill v2./' "$HOME/.codex/AGENTS.md"
+sed -i.orig 's/Use the atoll skill\./Use the atoll skill v2./' "$HOME/.codex/AGENTS.md"; rm -f "$HOME/.codex/AGENTS.md.orig"   # portable GNU/BSD in-place edit
 bash "$SYNC"
 grep -qF 'atoll skill v2.' "$HOME/.agents/global-rules.md" || fail 'Atoll block change was not kept in the shared file'
 grep -qF 'atoll skill v2.' "$HOME/.codex/AGENTS.md" || fail 'Atoll block change lost from AGENTS.md'

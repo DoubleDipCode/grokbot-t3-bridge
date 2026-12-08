@@ -177,6 +177,17 @@ Rules that every agent session on this Mac should follow live in **one file: `~/
 
 **Installers that edit these files.** The Atoll skill installer and the CI run notifier rewrite their block between `<!-- ATOLL:GLOBAL-INSTRUCTIONS:START/END -->` and `<!-- CI-RUN-NOTIFICATIONS:START/END -->` markers in `AGENTS.md`, and the notifier also appends its block to `CLAUDE.md`. Before it rebuilds, the sync copies those two blocks back into the shared file and removes the copy from `CLAUDE.md`, so a re-run of either installer is kept, not overwritten, and nothing is duplicated. Both installers refuse a symlink target, which is why `~/.codex/AGENTS.md` and `~/.claude/CLAUDE.md` stay regular files. A new marker name needs adding to `MARKERS` in the script.
 
+**On the devbox (Linux)** the same files and script are used, and a systemd user timer (`grokbot-sync-global-rules.timer`, every 30 minutes and 2 minutes after boot) runs `~/.grokbot-hooks/sync-global-rules.sh` in place of the launchd agent. The devbox has its own copy of `~/.agents/global-rules.md`: a rule that both machines need goes into both copies. Check it with `systemctl --user list-timers grokbot-sync-global-rules.timer`.
+
+**Devbox rule: Docker needs a CI host lease** (added 2026-12-08, BOA-7752, runner-fleet PR #10). The devbox copy has this section after "No Docker on this MacBook":
+
+```markdown
+## Docker on the devbox needs a CI host lease (added 2026-12-08, Anton's rule)
+- On the devbox, before starting Docker, Supabase or any local E2E stack, run it under a CI host lease: `ci-lease run --heavy --label <thread or worktree> -- <command>` for a command that ends, or `ci-lease hold --heavy --label <label> --compose-project <project>` for a stack left running, then `ci-lease release --label <label>` when done.
+- Stop your stacks when finished. Stacks without a lease that are older than 2 hours are stopped automatically.
+- Never start containers on the Macs.
+```
+
 **Safety.** The sync refuses to run (exit 3, prints no match) if the shared or Codex-only file contains secret-like text, so keep secrets out of these files.
 
 **Set up or repair:** `bash scripts/install-global-rules.sh` (idempotent; first run keeps `CLAUDE.md.bak-pre-sync` and `AGENTS.md.bak-pre-sync`; `--seed` starts a missing shared file from AGENTS.md). Remove with `bash scripts/uninstall-global-rules.sh`; to go back to hand-kept files copy the two `.bak-pre-sync` files over the live ones. Test: `bash tests/sync-global-rules-test.sh`.
