@@ -159,10 +159,10 @@ expect "$(REG "SELECT count(*) FROM threads WHERE worktree='$WN' AND thread_id I
 
 # ---- 7. Approval ping carries the thread id and leaves the row's status alone ---------------------
 before=$(wc -l < "$CALLS" | tr -d ' ')
-jq -n --arg cwd "$W1" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}' | env T3CODE_THREAD_ID=tid1 bash "$REPO/hooks/notify.sh" codex-permission
+jq -n --arg cwd "$W1" '{cwd:$cwd,notification_type:"permission_prompt",message:"Claude needs your permission to use Bash"}' | env T3CODE_THREAD_ID=tid1 bash "$REPO/hooks/notify.sh" claude-notify
 for ((i=0; i<500; i++)); do [ "$(wc -l < "$CALLS" | tr -d ' ')" -gt "$before" ] && break; sleep 0.02; done
 expect "$(last .thread_id)" tid1 'approval thread id'
-expect "$(last .status)" 'needs_input approval Bash: ls' 'approval status'
+expect "$(last .status)" 'needs_input approval Claude needs your permission to use Bash' 'approval status'
 expect "$(REG "SELECT status_word FROM threads WHERE worktree='$W1'")" milestone 'approval does not rewrite the stored status'
 
 # ---- 8. Summary: only this bot, open/done/worktree_missing, newest first, capped -------------------
@@ -319,10 +319,10 @@ sqlite3 "$GROKBOT_T3_DB" "INSERT INTO orchestration_v2_projection_threads VALUES
 hook claude "$R" 'idle root cli down wrong project' rootDX
 expect "$(last .thread_id)" '' 'CLI down: root thread of another project rejected'
 # CLI down and nothing in the database: the env id goes out, but another session never gets it.
-approval() { # <worktree> [env thread id]: a Codex permission ping, waits for the callback
+approval() { # <worktree> [env thread id]: a Claude permission ping, waits for the callback
   local before i
   before=$(wc -l < "$CALLS" | tr -d ' ')
-  jq -n --arg cwd "$1" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}' | env ${2:+T3CODE_THREAD_ID="$2"} bash "$REPO/hooks/notify.sh" codex-permission
+  jq -n --arg cwd "$1" '{cwd:$cwd,notification_type:"permission_prompt",message:"Claude needs your permission to use Bash"}' | env ${2:+T3CODE_THREAD_ID="$2"} bash "$REPO/hooks/notify.sh" claude-notify
   for ((i=0; i<500; i++)); do [ "$(wc -l < "$CALLS" | tr -d ' ')" -gt "$before" ] && return; sleep 0.02; done
   fail 'no approval ping'
 }

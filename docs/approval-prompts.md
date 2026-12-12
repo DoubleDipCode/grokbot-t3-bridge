@@ -24,7 +24,7 @@ Ordered from least to most risky. None of them is applied by `install.sh`; they 
 
 2. **Allow specific, narrow commands in `permissions.allow`** (`~/.claude*/settings.json`, or a project's `.claude/settings.json`). Good for a fixed command you run all the time, for example `Bash(npm run lint)` or `Bash(python3 scripts/check.py:*)` (check the exact pattern syntax of your Claude Code version in `/permissions`). It does not help with heredocs: the allowlist matches the command, and a rule loose enough to match an arbitrary heredoc (`Bash(cat:*)`, `Bash(python3:*)`) allows everything that starts the same way, including the dangerous ones. Do not add rules like that to quiet this prompt.
 
-3. **Rely on the alert and approve by hand.** With the routing and the pending-approvals sweep the bot now messages you within about 10 minutes (the `Notification` hook within seconds), naming the blocked thread and its parent. Approving takes a click in T3. This is the default.
+3. **Rely on the alert and approve by hand.** Claude can notify the bot within seconds. Codex logs permission requests locally. By default, a T3 request becomes eligible for a bot alert after 3 minutes. The next sweep checks whether it is still pending. Open the named thread in T3 to approve the request.
 
 4. **Auto-approve with a hook or a `bypassPermissions`-style mode.** Not recommended and not provided here. A hook that answers `allow` to every Bash prompt turns off the check that exists to stop an unintended `rm -rf`; the 2026-11-10 prompts were false alarms, but the same prompt is what you want in front of a real one.
 

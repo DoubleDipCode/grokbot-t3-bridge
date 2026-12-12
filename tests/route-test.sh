@@ -88,7 +88,7 @@ db_thread lone-agent proj-1 'Agent thread without parent' "$WX" - agent mcp
 printf '%s\torcy\n' "$WP" > "$GROKBOT_HOOKS_DIR/markers.tsv"
 
 # A ping ends with worker-complete; a prompt that cannot be routed ends with a no-marker line.
-ends() { echo $(( $(grep -c 'worker-complete\|no-marker\|instant approvals off' "$LOGF" || true) )); }
+ends() { echo $(( $(grep -c 'worker-complete\|no-marker\|codex-permission local-only' "$LOGF" || true) )); }
 waitdone() { # <ends() before>
   local i
   for ((i=0; i<500; i++)); do
@@ -122,32 +122,35 @@ case "$(last .status)" in 'needs_input approval '*) ;; *) fail "status: $(last .
 [ ! -f "$GROKBOT_HOOKS_DIR/threads.sqlite" ] || [ "$(sqlite3 "$GROKBOT_HOOKS_DIR/threads.sqlite" "SELECT count(*) FROM threads WHERE worktree='$WA'")" = 0 ] || fail 'routed worktree got a registry row'
 grep -q "claude-notify route=parent bot=orcy sub=builder-a parent=parent " "$LOGF" || fail 'route not logged'
 
-# --- 2. Same without the env id (Codex): found by worktree path. ---
+# --- 2. A Codex permission request in a routable sub-thread: logged locally, never sent or routed. ---
+cli_before="$(cat "$FAKE_T3/cli-calls" 2>/dev/null || true)"
 approve "$WB" '' codex-permission
-count 2
-[ "$(last .route)" = parent ] && [ "$(last .sub_thread_id)" = builder-b ] || fail "codex route: $(tail -n1 "$CALLS")"
-# From a subdirectory of the worktree too.
+count 1
+[ "$(cat "$FAKE_T3/cli-calls" 2>/dev/null || true)" = "$cli_before" ] || fail 'codex-permission asked T3'
+grep -q 'codex-permission local-only tool=none thread=none$' "$LOGF" || fail 'codex-permission not logged locally'
+! grep -q 'codex-permission route=\|codex-permission no-marker' "$LOGF" || fail 'codex-permission was routed'
+# A Claude prompt from a subdirectory of the same worktree is still routed by worktree path.
 mkdir -p "$WB/sub/dir"
-approve "$WB/sub/dir" builder-b
-count 3
-[ "$(last .sub_thread_id)" = builder-b ] || fail "subdir: $(tail -n1 "$CALLS")"
+approve "$WB/sub/dir"
+count 2
+[ "$(last .sub_thread_id)" = builder-b ] && [ "$(last .route)" = parent ] || fail "subdir: $(tail -n1 "$CALLS")"
 
 # --- 3. A grandchild walks up two levels to the marked ancestor. ---
 approve "$WG" grandchild
-count 4
+count 3
 [ "$(last .parent_thread_id)" = parent ] && [ "$(last .sub_thread_id)" = grandchild ] || fail "grandchild: $(tail -n1 "$CALLS")"
 
 # --- 4. Not routable: a thread of your own, a folder T3 does not know. Logged, nothing sent. ---
 approve "$WU" user-thread
 approve "$WN"
-count 4
+count 3
 grep -q "claude-notify no-marker $WU" "$LOGF" && grep -q "claude-notify no-marker $WN" "$LOGF" || fail 'no-marker lines missing'
 
 jq -n --arg wt "$WP" '{thread:{threadId:"parent",projectId:"proj-1",title:"Orchestrator",worktreePath:$wt,archived:false}}' > "$FAKE_T3/parent.json"
 # --- 5. Project fallback: an agent-launched thread with no parent goes to the project's bot, and
 #        only that kind. The registry learns the project from a marked turn. ---
 approve "$WX" lone-agent
-count 4                                  # no registry row for proj-1 yet: nothing to fall back to
+count 3                                  # no registry row for proj-1 yet: nothing to fall back to
 jq -n --arg cwd "$WP" '{cwd:$cwd,session_id:"s0",last_assistant_message:"x"}' | env T3CODE_THREAD_ID=parent bash "$REPO/hooks/notify.sh" claude
 for ((i=0; i<500; i++)); do [ "$(sqlite3 "$GROKBOT_HOOKS_DIR/threads.sqlite" "SELECT project_id FROM threads WHERE worktree='$WP'" 2>/dev/null)" = proj-1 ] && break; sleep 0.02; done
 [ "$(sqlite3 "$GROKBOT_HOOKS_DIR/threads.sqlite" "SELECT project_id FROM threads WHERE worktree='$WP'")" = proj-1 ] || fail 'registry did not learn the project'
@@ -187,7 +190,7 @@ mv "$GROKBOT_T3_DB.off" "$GROKBOT_T3_DB"
 
 # --- 7. Sweep over T3's pending approvals. ---
 rm -rf "$GROKBOT_STATE_DIR/approvals"
-db_request req-young builder-a command pending 3        # younger than 10 minutes: not yet
+db_request req-young builder-a command pending 1        # younger than 3 minutes (the default): not yet
 db_request req-resolved builder-b command resolved 40
 db_request req-ancient builder-b command pending 4000   # more than 48 hours: ignore
 db_request req-a builder-a command pending 25
@@ -200,6 +203,8 @@ jq -s -e 'map(.status) | (index("stalled 25m approval_pending command") != null)
 jq -s -e 'map(select(.thread_id == "builder-a"))[0] | .bot == "orcy" and .route == "parent" and .sub_thread_id == "builder-a" and .parent_thread_id == "parent" and .harness == "sweep" and .worktree == "'"$WA"'"' "$CALLS" >/dev/null || fail "sweep builder payload: $(cat "$CALLS")"
 jq -s -e 'map(select(.thread_id == "parent"))[0] | .route == "marker" and .sub_thread_id == "" and .parent_thread_id == ""' "$CALLS" >/dev/null || fail "sweep marked payload: $(cat "$CALLS")"
 grep -q 'no-route approval thread=user-thread' "$LOGF" || fail 'no-route not logged'
+# Resolve it now, so it cannot age past 3 minutes while the rest of the test runs.
+sqlite3 "$GROKBOT_T3_DB" "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved' WHERE runtime_request_id='req-young';"
 sweep; sweep
 count 3                                                 # once per request
 db_request req-new builder-b command pending 11
@@ -283,11 +288,12 @@ sqlite3 "$GROKBOT_T3_DB" "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 
   INSERT INTO orchestration_v2_projection_runtime_requests SELECT 'req-page-'||i, 'builder-b', 'command', 'pending', strftime('%Y-%m-%dT%H:%M:%fZ','now','-'||(2000+i)||' minutes'), NULL FROM n;"
 mkdir -p "$GROKBOT_STATE_DIR/approvals"
 for i in $(seq 1 210); do echo sent > "$GROKBOT_STATE_DIR/approvals/$(printf '%s' "req-page-$i" | shasum -a 256 | awk '{print $1}')"; done
-db_request req-after-pages builder-b command pending 9.5
+db_request req-after-pages builder-b command pending 1
 db_request req-after-pages2 builder-b command pending 11
 sweep
 count 1
 [ "$(last .status)" = 'stalled 11m approval_pending command' ] || fail "request behind 210 handled ones: $(tail -n1 "$CALLS")"
+sqlite3 "$GROKBOT_T3_DB" "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved' WHERE runtime_request_id='req-after-pages';"
 
 # --- 9g. The project lookup failing is not a verdict either. ---
 : > "$CALLS"
@@ -302,29 +308,61 @@ sweep
 count 1
 [ "$(last .route)" = project ] && [ "$(last .thread_id)" = lone2 ] || fail "lone2 after registry recovered: $(tail -n1 "$CALLS")"
 
-# --- 9h. GROKBOT_INSTANT_APPROVAL=0 in <bot>.env drops only the instant Codex permission ping. ---
+# --- 9h. Codex PermissionRequest is local-only for every bot and setting; Claude prompts and the sweep
+#         still report. GROKBOT_INSTANT_APPROVAL no longer matters. ---
 : > "$CALLS"
 cp "$GROKBOT_HOOKS_DIR/orcy.env" "$TMP/orcy.env.orig"
-approve "$WP" parent codex-permission                    # line absent: sent as before
-count 1
+cli_before="$(cat "$FAKE_T3/cli-calls" 2>/dev/null || true)"
+reg_before="$(shasum < "$GROKBOT_HOOKS_DIR/threads.sqlite")"
+perm() { # <cwd> <env thread id> <tool name>: a Codex permission request, synchronous
+  jq -n --arg cwd "$1" --arg t "$3" '{cwd:$cwd,hook_event_name:"PermissionRequest",tool_name:$t,tool_input:{command:"secret-arg"}}' |
+    env ${2:+T3CODE_THREAD_ID="$2"} bash "$REPO/hooks/notify.sh" codex-permission || fail 'codex-permission exit code'
+}
+perm "$WP" parent Bash                                   # marked worktree
+perm "$WB" builder-b mcp__t3_code_direct__delegate_task  # routed sub-thread, the T3 delegate tool
 echo 'GROKBOT_INSTANT_APPROVAL=1' >> "$GROKBOT_HOOKS_DIR/orcy.env"
-approve "$WP" parent codex-permission                    # any other value: sent
-count 2
+perm "$WP" parent Bash
 cp "$TMP/orcy.env.orig" "$GROKBOT_HOOKS_DIR/orcy.env"
 echo 'GROKBOT_INSTANT_APPROVAL=0' >> "$GROKBOT_HOOKS_DIR/orcy.env"
-approve "$WP" parent codex-permission                    # marked worktree: skipped
-approve "$WB" builder-b codex-permission                 # routed sub-thread: skipped too
-count 2
-grep -q 'orcy codex-permission skipped (instant approvals off)' "$LOGF" || fail 'skip not logged'
-approve "$WP" parent                                     # Claude Code prompts are not affected
-count 3
-[ "$(last .harness)" = claude-notify ] || fail "claude-notify with opt-out: $(tail -n1 "$CALLS")"
-sqlite3 "$GROKBOT_T3_DB" "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved';"  # earlier ones age past 10m during the run
+perm "$WP" parent Bash
+sleep 1                                                  # a stray background sender would show up here
+count 0
+grep -q 'codex-permission local-only tool=mcp__t3_code_direct__delegate_task thread=builder-b$' "$LOGF" || fail 'delegate_task not logged'
+[ "$(grep -c 'codex-permission local-only tool=Bash thread=parent$' "$LOGF")" = 3 ] || fail 'marked codex-permission not logged'
+! grep -q 'secret-arg\|instant approvals off\|codex-permission bot=\|codex-permission route=' "$LOGF" || fail 'codex-permission logged details or was handled as a ping'
+[ "$(cat "$FAKE_T3/cli-calls" 2>/dev/null || true)" = "$cli_before" ] || fail 'codex-permission asked T3'
+[ "$(shasum < "$GROKBOT_HOOKS_DIR/threads.sqlite")" = "$reg_before" ] || fail 'codex-permission changed the registry'
+approve "$WP" parent                                     # positive control: Claude Code prompts are sent
+count 1
+[ "$(last .harness)" = claude-notify ] || fail "claude-notify after codex: $(tail -n1 "$CALLS")"
+sqlite3 "$GROKBOT_T3_DB" "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved';"  # earlier ones would age past 3m during the run
 db_request req-optout builder-b command pending 40       # really pending in T3: the sweep still reports it
 sweep
-count 4
-[ "$(last .status)" = 'stalled 40m approval_pending command' ] || fail "sweep with opt-out: $(tail -n1 "$CALLS")"
+count 2
+[ "$(last .status)" = 'stalled 40m approval_pending command' ] || fail "sweep after codex-permission: $(tail -n1 "$CALLS")"
 cp "$TMP/orcy.env.orig" "$GROKBOT_HOOKS_DIR/orcy.env"
+
+# --- 9i. Default sweep threshold is 3 minutes; resolved requests are never sent; the setting still wins. ---
+: > "$CALLS"
+db_request req-2m builder-a command pending 2            # under 3 minutes: not yet
+db_request req-3m builder-b command pending 3            # at the threshold: sent
+db_request req-res5 builder-a command resolved 5         # resolved: never
+sweep
+count 1
+[ "$(last .status)" = 'stalled 3m approval_pending command' ] && [ "$(last .thread_id)" = builder-b ] && [ "$(last .harness)" = sweep ] || fail "3-minute threshold: $(tail -n1 "$CALLS")"
+sweep
+count 1                                                  # once per request
+sqlite3 "$GROKBOT_T3_DB" "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved' WHERE runtime_request_id='req-2m';"
+db_request req-5m builder-a command pending 5
+GROKBOT_APPROVAL_MINUTES=10 sweep                        # an explicit setting overrides the default
+count 1
+sweep
+count 2
+[ "$(last .status)" = 'stalled 5m approval_pending command' ] || fail "default after override: $(tail -n1 "$CALLS")"
+db_request req-late builder-a command pending 6          # resolved before a sweep saw it: never sent
+sqlite3 "$GROKBOT_T3_DB" "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved' WHERE runtime_request_id='req-late';"
+sweep
+count 2
 
 # --- 10. Without registry-lib.sh nothing routes and nothing breaks. ---
 : > "$CALLS"
@@ -353,4 +391,4 @@ rm "$WP/.grokbot"
 if [ "${ROUTE_MODE:-}" != openbot ]; then
   ROUTE_MODE=openbot bash "$0" || exit 1
 fi
-echo "PASS${ROUTE_MODE:+ ($ROUTE_MODE mode)}: routing of marker-less sub-threads (parent route, grandchild, Codex path lookup, project fallback, CLI fallback, switches) and the pending-approval sweep (age window, once per request, retries, archived, no-route)"
+echo "PASS${ROUTE_MODE:+ ($ROUTE_MODE mode)}: routing of marker-less sub-threads (parent route, grandchild, path lookup, project fallback, CLI fallback, switches; Codex PermissionRequest local log only) and the pending-approval sweep (3-minute default, age window, resolved, once per request, retries, archived, no-route)"

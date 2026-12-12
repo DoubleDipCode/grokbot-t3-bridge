@@ -275,9 +275,15 @@ def main():
                 data = verify(requests.get(timeout=2))
                 assert data['status'] == 'needs_input approval Claude needs your permission to use Bash'
                 assert data['harness'] == 'claude-notify' and data['bot'] == 'ob'
-            invoke('codex-permission', dict(cwd=str(ob), hook_event_name='PermissionRequest',
-                                            tool_name='Bash', tool_input=dict(command='ls -la')))
-            assert verify(requests.get(timeout=2))['status'] == 'needs_input approval Bash: ls -la'
+            # Codex PermissionRequest is logged locally and never delivered.
+            result = run('bash', str(REPO / 'hooks/notify.sh'), 'codex-permission',
+                         input=json.dumps(dict(cwd=str(ob), hook_event_name='PermissionRequest',
+                                               tool_name='mcp__t3_code_direct__delegate_task',
+                                               tool_input=dict(task='x'))), env=env, cwd=root)
+            assert result.stdout == '', result.stdout
+            assert 'codex-permission local-only tool=mcp__t3_code_direct__delegate_task ' in log.read_text()
+            time.sleep(0.5)
+            expect_none('codex-permission is local only')
 
             # 5. The sweep: a waiting status past GROKBOT_STALE_SECONDS is re-sent as "stale ...".
             (ob / '.t3-status').write_text('waiting for CI')

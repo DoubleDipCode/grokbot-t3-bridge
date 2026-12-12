@@ -129,17 +129,25 @@ with tempfile.TemporaryDirectory(prefix='grokbot-http-') as temp:
                 ('claude-notify', dict(cwd=str(work / '.'), hook_event_name='Notification',
                                        notification_type='permission_prompt',
                                        message='Claude needs your permission to use Bash'),
-                 'needs_input approval Claude needs your permission to use Bash'),
-                ('codex-permission', dict(cwd=str(work), hook_event_name='PermissionRequest',
-                                          tool_name='Bash', tool_input=dict(command='ls -la')),
-                 'needs_input approval Bash: ls -la')]:
+                 'needs_input approval Claude needs your permission to use Bash')]:
             for _ in range(2):
                 invoke(mode, payload)
                 body = received.get(timeout=1)
                 assert body['status'] == expected and body['harness'] == mode, body
                 assert body['worktree'] == str(work)
+        # Codex PermissionRequest (also for the T3 delegate tool): a local log line, no HTTP request.
+        for tool in ('Bash', 'mcp__t3_code_direct__delegate_task'):
+            result = run('bash', str(REPO / 'hooks/notify.sh'), 'codex-permission',
+                         input=json.dumps(dict(cwd=str(work), hook_event_name='PermissionRequest',
+                                               tool_name=tool, tool_input=dict(command='ls -la'))),
+                         env=env, cwd=root)
+            assert result.stdout == '', result.stdout
+            assert f'codex-permission local-only tool={tool} ' in (hooks / 'notify.log').read_text()
+        time.sleep(1)
+        assert received.empty(), 'codex-permission sent an HTTP request'
+        assert 'ls -la' not in (hooks / 'notify.log').read_text()
         assert (work / '.t3-status').read_text() == 'waiting new external event'
-        print('PASS: local HTTP, T3/Claude/Codex identity, legacy/null fields, dedupe, sweep isolation, approval pings')
+        print('PASS: local HTTP, T3/Claude/Codex identity, legacy/null fields, dedupe, sweep isolation, approval pings, Codex PermissionRequest local only')
     finally:
         server.shutdown()
         server.server_close()
