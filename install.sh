@@ -55,7 +55,7 @@ add_hook() {
 }
 
 # 2. Codex: ~/.codex/hooks.json (created if missing).
-#    Stop pings at turn end; PermissionRequest pings when Codex is about to ask for approval;
+#    Stop pings at turn end; PermissionRequest writes a local log line only (no ping) when Codex is about to ask for approval;
 #    UserPromptSubmit records the turn start (sends nothing) so a turn that dies before Stop is noticed.
 CODEX_HOOKS="$HOME/.codex/hooks.json"
 echo "Codex:"

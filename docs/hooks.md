@@ -105,7 +105,7 @@ Field mapping: `cwd` (else `workspacePaths[0]`, else `$PWD`) is the working dire
 
 **Never register `PreToolUse`.** agy treats a `PreToolUse` hook that prints `{}` as a denial and blocks the tool call. These hooks only use `PreInvocation` and `Stop`.
 
-**Approvals.** agy has no approval-prompt hook, so there is no instant ping like `claude-notify`. T3 records an Antigravity approval or question as a pending request like any other provider's, and the [pending-approvals sweep](#the-pending-approvals-sweep) reports it as `stalled <N>m approval_pending <kind>` once it has waited `GROKBOT_APPROVAL_MINUTES` (default 10). That sweep has no provider filter, so it already covers Antigravity.
+**Approvals.** agy has no approval-prompt hook, so there is no instant ping like `claude-notify`. T3 records an Antigravity approval or question as a pending request like any other provider's, and the [pending-approvals sweep](#the-pending-approvals-sweep) reports it as `stalled <N>m approval_pending <kind>` once it has waited `GROKBOT_APPROVAL_MINUTES` (default 3). That sweep has no provider filter, so it already covers Antigravity.
 
 **The stall check** looks for a process named `agy` (next to `codex` and `claude`) with its working directory in the worktree.
 
@@ -140,44 +140,43 @@ Worktrees without a recorded turn start (older installs, hooks not registered) b
 
 ## Approval-prompt pings
 
-A thread blocked on a permission prompt has not ended its turn, so Stop never fires and the sweep used to see it as busy. Two extra events ping while the prompt is open:
+A thread can wait for approval before its Stop hook runs. The two harnesses handle permission events differently.
 
-| Harness | Event | Command | Fires |
-| --- | --- | --- | --- |
-| Claude Code | `Notification` | `notify.sh claude-notify` | About 6 seconds after a permission prompt appears (`notification_type: permission_prompt`) |
-| Codex | `PermissionRequest` | `notify.sh codex-permission` | When Codex is about to ask for approval |
+| Harness | Event | Command | Fires | Sends |
+| --- | --- | --- | --- | --- |
+| Claude Code | `Notification` | `notify.sh claude-notify` | About 6 seconds after a permission prompt appears (`notification_type: permission_prompt`) | `needs_input approval <summary>` |
+| Codex | `PermissionRequest` | `notify.sh codex-permission` | When Codex is about to ask for approval | Nothing: [local log only](#codex-permission-requests-are-local-only) |
 
-Both send the usual payload with status `needs_input approval <summary>` (summary: one line, at most 200 bytes) and they:
+The Claude hook sends `needs_input approval <summary>` with the usual payload. The summary fits on one line of up to 200 bytes.
 
-- **Always ping.** No dedupe, like `needs_input`. They never write the status file or the dedupe cache, so the thread's own status is unchanged.
-- **Find the marker** in the hook's `cwd` or any parent up to the git toplevel. If the marker is gone but the worktree is in `markers.tsv`, they still ping. With neither, a delegated or agent-launched T3 thread is [routed to its parent's bot](#routing-for-marker-less-threads-and-the-pending-approvals-sweep).
-- **Never block the harness.** Everything after reading stdin runs detached; curl has a 10-second timeout; nothing is printed and the exit code is 0. The Codex handler prints no decision, so Codex still shows its own prompt.
-- **Claude summary:** the command of the last `tool_use` in the transcript (`Bash: npm publish`) when it can be read, else the notification message (`Claude needs your permission to use Bash`). The transcript is only read for this one line and is never sent.
-- **Codex summary:** `tool_name: tool_input.description`, or the command when there is no description. Commands can contain secrets, so the summary is cut to 200 bytes and goes only to the bot's own webhook; log lines hold the first 80 bytes of status.
+- The hook sends each prompt without updating the status file or the deduplication cache.
+- It looks for the marker from the hook's `cwd` up to the Git root. If the marker is gone, it checks `markers.tsv`. With neither, a delegated or agent-launched T3 thread is [routed to its parent's bot](#routing-for-marker-less-threads-and-the-pending-approvals-sweep).
+- The hook starts a background process for delivery. Curl has a 10-second timeout.
+- **Summary:** the command of the last `tool_use` in the transcript (`Bash: npm publish`) when it can be read, else the notification message (`Claude needs your permission to use Bash`). The transcript is only read for this one line and is never sent.
 
 Claude `notification_type` values that count as approval or input: `permission_prompt`, `elicitation_dialog`, `elicitation_url_dialog`, `agent_needs_input`. Everything else (`idle_prompt`, `auth_success`, `quota_*`, `agent_completed`, ...) is ignored; `idle_prompt` means the turn already ended, which the Stop ping covers. Claude versions that send no type are matched on a message containing "permission".
 
-**Codex `notify`:** Codex's `notify` setting supports only `agent-turn-complete`; `approval-requested` exists only for its built-in TUI notifications. Use the `PermissionRequest` hook instead. It may also fire for requests that Codex's auto-review then approves, so an occasional ping needs no action.
+**Codex `notify`:** Codex's `notify` setting supports only `agent-turn-complete`; `approval-requested` exists only for its built-in TUI notifications. The `PermissionRequest` hook is the only Codex event for this, and it also fires for requests that Codex's auto-review or T3 then approves itself.
 
-### Turning off the instant Codex pings for one bot
+### Codex permission requests are local only
 
-In T3 Auto mode the Codex `PermissionRequest` hook can fire many times in one run for requests that T3 then approves itself. To stop those pings for one bot, add this line to `~/.grokbot-hooks/<bot>.env`:
+Codex can fire `PermissionRequest` before T3 automatically approves an MCP tool call such as `mcp__t3_code_direct__delegate_task`. The event alone does not show that the thread needs human input.
 
-```text
-GROKBOT_INSTANT_APPROVAL=0
-```
+`notify.sh codex-permission` writes one line to `notify.log` and exits with code 0 and no output.
 
-- The line must be exactly that: no `export`, quotes, spaces or trailing comment. Without it (or with any other value) every ping is sent, as before.
-- It drops only `codex-permission` pings, including those for sub-threads routed to this bot. `notify.log` shows `<bot> codex-permission skipped (instant approvals off)`. A skipped ping also does not update the thread registry and is not recorded in Atoll. `claude-notify` pings are still sent.
-- Requests that are really waiting in T3 are still reported by the [pending-approvals sweep](#the-pending-approvals-sweep), after `GROKBOT_APPROVAL_MINUTES` (default 10). The sweep runs with other hook runs or from the optional launchd job, so install that job if nothing else may be running.
-- Do not use it where the sweep cannot see the prompt: Codex outside T3, `GROKBOT_APPROVAL_MINUTES=0`, `GROKBOT_REGISTRY=0` or `GROKBOT_T3_DB_LOOKUP=0`.
-- `set-webhook.sh` rewrites the env file, so add the line again after you run it.
+`<time> codex-permission local-only tool=<tool name> thread=<T3CODE_THREAD_ID or none>`
+
+The hook omits commands, arguments and working directories. It skips routing, delivery, registry updates and sweeps.
+
+The [pending-approvals sweep](#the-pending-approvals-sweep) reports `stalled <N>m approval_pending <kind>` when T3 still shows the request as pending for at least `GROKBOT_APPROVAL_MINUTES` minutes (default 3). Stop events trigger sweeps. Schedule `notify.sh --sweep` for periods without Stop events. Codex outside T3 gets no approval alert. Setting `GROKBOT_APPROVAL_MINUTES=0`, `GROKBOT_REGISTRY=0` or `GROKBOT_T3_DB_LOOKUP=0` disables these sweep alerts.
+
+The hook ignores the old per-bot `GROKBOT_INSTANT_APPROVAL` setting.
 
 Checked on 2026-11-04 against the [Claude hooks reference](https://code.claude.com/docs/en/hooks) and the [Codex hooks reference](https://developers.openai.com/codex/hooks); the installed codex-cli 0.166.0 binary knows the `PermissionRequest` event.
 
 ### Stall fallback in the sweep
 
-Hooks can miss a prompt (older harness, hook not trusted, config dir not registered). The sweep (`notify.sh --sweep`, and the background sweep every hook run starts) has two stall pings. Both use `GROKBOT_STALL_MINUTES` (default `45`), the same age rule (newer of the status-file mtime and the last successful ping) and the same one-attempt-per-status-revision dedupe:
+Hooks can miss a prompt (older harness, hook not trusted, config dir not registered). The sweep (`notify.sh --sweep`, and the background sweep each Stop event starts) has two stall pings. Both use `GROKBOT_STALL_MINUTES` (default `45`), the same age rule (newer of the status-file mtime and the last successful ping) and the same one-attempt-per-status-revision dedupe:
 
 - **No harness running:** `stalled <N>m <original status>`, N being the real age.
 - **A harness is running** in the worktree (or a subdirectory) but it has gone quiet: `stalled <N>m approval? <original status>`. Extra conditions:
@@ -206,13 +205,13 @@ Why not copy the marker at delegation time? Nothing in the hooks sees a delegati
 
 ### The pending-approvals sweep
 
-T3 keeps every approval prompt and question that is waiting for a human (`orchestration_v2_projection_runtime_requests`, `status = 'pending'`; `t3 thread show` reports the count as `pendingRequestCount`). On every sweep (each hook run in the background, and the launchd sweep) the hooks read that table read-only and, for each request that
+T3 keeps every approval prompt and question that is waiting for a human (`orchestration_v2_projection_runtime_requests`, `status = 'pending'`; `t3 thread show` reports the count as `pendingRequestCount`). On every sweep (after a Stop event or via `notify.sh --sweep`) the hooks read that table read-only and, for each request that
 
-- is older than `GROKBOT_APPROVAL_MINUTES` (default `10`; `0` turns this off) and not older than 48 hours,
+- has waited at least `GROKBOT_APPROVAL_MINUTES` minutes (default `3`, `0` disables alerts) and at most 48 hours,
 - belongs to a thread that is not archived or deleted,
 - has a bot (its own marker, else the routes above),
 
-send one ping: status `stalled <N>m approval_pending <kind>`, `harness: "sweep"`, `thread_id` of the blocked thread, and the `route` fields. It is sent once per request (state in `state/approvals/`, keyed by a hash of the request id). Marked threads get it too, as a reminder after the immediate `needs_input approval` ping. A request with no bot is logged once as `sweep no-route approval thread=<id>`. A failed send, or a failed lookup of the thread or one of its ancestors (`route-lookup-failed` in the log), is tried again by later sweeps, three attempts in all; requests already handled are skipped, so a backlog drains 5 pings per run (failed lookups count toward the 5, so a dead T3 cannot hold the sweep for long; the list is read 200 requests at a time, up to 2000). A failing `t3` command sets the same five-minute breaker the registry uses. `GROKBOT_REGISTRY=0` turns the routing and this sweep off along with the rest of the thread lookups, so no thread ids or titles are sent. The sweep does not touch the status-based stall state of any worktree.
+send one ping: status `stalled <N>m approval_pending <kind>`, `harness: "sweep"`, `thread_id` of the blocked thread, and the `route` fields. It is sent once per request (state in `state/approvals/`, keyed by a hash of the request id). For Codex this is the first approval alert. For Claude it can follow an immediate `needs_input approval` ping. A request with no bot is logged once as `sweep no-route approval thread=<id>`. A failed send, or a failed lookup of the thread or one of its ancestors (`route-lookup-failed` in the log), is tried again by later sweeps, three attempts in all; requests already handled are skipped, so a backlog drains 5 pings per run (failed lookups count toward the 5, so a dead T3 cannot hold the sweep for long; the list is read 200 requests at a time, up to 2000). A failing `t3` command sets the same five-minute breaker the registry uses. `GROKBOT_REGISTRY=0` turns the routing and this sweep off along with the rest of the thread lookups, so no thread ids or titles are sent. The sweep does not touch the status-based stall state of any worktree.
 
 This is the safety net for prompts that no hook reported: a harness whose config dir has no hook registered, a hook that failed, or a provider that sends no event.
 
@@ -336,7 +335,7 @@ Both were silent, because a no-marker run was only logged in debug mode. Now the
 | --- | --- |
 | `event` | Always `t3_turn_ended`, including plain CLI callbacks, for compatibility. |
 | `bot` | Bot name from the [marker file](#marker-and-status-files). |
-| `harness` | The argument the hook was called with: `codex`, `claude`, `antigravity`, `unknown`, `claude-notify`, `codex-permission`, or `sweep`. Pings about a failed T3 run use `t3-run`. |
+| `harness` | The argument the hook was called with: `codex`, `claude`, `antigravity`, `unknown`, `claude-notify`, or `sweep` (`codex-permission` sends nothing). Pings about a failed T3 run use `t3-run`. |
 | `worktree` | Absolute path of the worktree root. |
 | `cwd` | Original hook working directory, with `$PWD` fallback. Not normalized to the git root. Empty for sweeps. |
 | `session_id` | Harness session ID from stdin, not a T3 thread ID. Empty if missing or not a string. |
@@ -386,7 +385,7 @@ Settings (environment or `~/.grokbot-hooks/config`): `GROKBOT_REGISTRY=0` turns 
 | `failed` | The agent is stuck. The rest says what blocked it. |
 | `stalled` | No status change or successful ping for 45 minutes (override: `GROKBOT_STALL_MINUTES`), with no running harness. One attempt per revision. |
 | `turn_ended_no_status` | The worktree has a marker but no status file (`.t3-status`). Read the thread. |
-| `needs_input approval <summary>` | Mid-turn: the harness is blocked on an approval or input prompt. Sent by `claude-notify` / `codex-permission`, harness field is that mode name. A bot cannot answer it; tell the human. |
+| `needs_input approval <summary>` | Mid-turn: the harness is blocked on an approval or input prompt. Sent by `claude-notify` (harness field `claude-notify`); `codex-permission` never sends. A bot cannot answer it; tell the human. |
 | `stalled <N>m turn_died <status>` | Sweep only: a turn started (turn-start hook) and never ended, no harness is running, and nothing changed for N minutes (default 45). Sent even if the old status was `done` or `waiting`. Once per dead turn. `<status>` is the worktree's last status text, `no_status` if there is none. Treat like `failed`. See [Turn-start hook](#turn-start-hook). |
 | `stalled <N>m approval_pending <kind>` | Sweep only (`harness: "sweep"`): T3's own list shows a request of that `kind` (`command`, `user_input`, ...) waiting for a human for N minutes. Once per request. See [pending approvals](#routing-for-marker-less-threads-and-the-pending-approvals-sweep). |
 | `failed open_failed <provider>: <message>` | `harness: "t3-run"`: T3 marked a run failed because the provider session never opened (not signed in, quota, provider error). No hook fired and the agent never ran. Once per run. Relaunch on another model. See [Failed T3 runs](#failed-t3-runs). |
@@ -419,7 +418,7 @@ What the log lines mean:
 | `... codexbot worktree_missing dropped (reason) /path` | The worktree was removed on purpose; nothing was sent and the entry is gone. |
 | `... codexbot worktree_missing gh-failed rc=N /path` | `gh` could not answer (`rc=142`: timed out), so the usual ping follows. |
 | `... codexbot worktree_missing skipped /path` | The env file has `GROKBOT_SKIP_WORKTREE_MISSING=1`, so this ping was [not sent](#turning-off-worktree_missing-pings-for-one-bot). Logged once per worktree. |
-| `... codexbot codex-permission skipped (instant approvals off)` | The env file has `GROKBOT_INSTANT_APPROVAL=0`, so this instant ping was [not sent](#turning-off-the-instant-codex-pings-for-one-bot). |
+| `... codex-permission local-only tool=<tool> thread=<id>` | A Codex `PermissionRequest` fired. It is [only logged](#codex-permission-requests-are-local-only); nothing was sent. |
 | `... codexbot webhook http=401` | Wrong or missing Authorization value. Run `set-webhook.sh` again. In OpenBot mode (`mode=openbot` at the end of the line): wrong signing secret, or the Mac's clock is more than 5 minutes off. |
 | `... codexbot webhook http=202 result=0 mode=openbot` | OpenBot accepted the callback (`http=200` there: it had that delivery id already). |
 | `... codexbot webhook openbot-retry-503` | OpenBot said 503 (host offline or busy); the hook tried once more after a second. The next `webhook http=` line is the retry's result. |

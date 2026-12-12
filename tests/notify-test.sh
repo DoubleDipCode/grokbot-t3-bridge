@@ -192,30 +192,44 @@ total 4
 [ "$(last .status)" = 'needs_input approval Form open
 line two' ] && { echo 'FAIL: newline kept'; exit 1; }
 [ "$(last .status)" = 'needs_input approval Form open line two' ] || { echo "FAIL: newline collapse: $(last .status)"; exit 1; }
-# Codex PermissionRequest.
-approve codex-permission "$(jq -n --arg cwd "$TMP/work" \
-  '{cwd:$cwd,session_id:"c1",hook_event_name:"PermissionRequest",tool_name:"Bash",tool_input:{command:"rm -rf build",description:"Remove the build dir"}}')"
-total 5
-[ "$(last .status)" = 'needs_input approval Bash: Remove the build dir' ] || { echo "FAIL: codex summary: $(last .status)"; exit 1; }
-approve codex-permission "$(jq -n --arg cwd "$TMP/work" \
-  '{cwd:$cwd,tool_name:"apply_patch",tool_input:{command:"apply_patch *** Begin Patch"}}')"
-total 6
-[ "$(last .status)" = 'needs_input approval apply_patch: apply_patch *** Begin Patch' ] || { echo "FAIL: codex command: $(last .status)"; exit 1; }
-# Long summaries are cut to 200 bytes.
-approve codex-permission "$(jq -n --arg cwd "$TMP/work" --arg c "$(printf 'x%.0s' {1..500})" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:$c}}')"
-total 7
-[ "$(last '.status | length')" -le 222 ] || { echo 'FAIL: summary not truncated'; exit 1; }
-# A directory with no marker and no map entry sends nothing.
+# Codex PermissionRequest: one local log line, nothing sent, no state or status written, exit 0.
+# codex_perm <json> [thread id]: synchronous; the log line is written before the hook exits.
+codex_perm() {
+  local out rc
+  out="$(printf '%s' "$1" | env ${2:+T3CODE_THREAD_ID="$2"} bash "$REPO/hooks/notify.sh" codex-permission)"; rc=$?
+  [ "$rc" = 0 ] && [ -z "$out" ] || { echo "FAIL: codex-permission rc=$rc out=$out"; exit 1; }
+}
+files_snapshot() { { find "$GROKBOT_STATE_DIR" "$GROKBOT_HOOKS_DIR" "$TMP/work" "$TMP/other" -path '*/.git' -prune -o -type f ! -name notify.log -print 2>/dev/null || true; } | sort | while IFS= read -r f; do printf '%s %s\n' "$(shasum < "$f")" "$f"; done; }
+state_before="$(files_snapshot)"
+log_before=$(grep -c 'codex-permission local-only' "$GROKBOT_HOOKS_DIR/notify.log" || true)
+codex_perm "$(jq -n --arg cwd "$TMP/work" \
+  '{cwd:$cwd,session_id:"c1",hook_event_name:"PermissionRequest",tool_name:"Bash",tool_input:{command:"rm -rf build SECRET_TOKEN=abc123",description:"Remove the build dir"}}')" tid-perm-1
+codex_perm "$(jq -n --arg cwd "$TMP/work" \
+  '{cwd:$cwd,hook_event_name:"PermissionRequest",tool_name:"mcp__t3_code_direct__delegate_task",tool_input:{task:"private brief text"}}')" tid-perm-2
+# No marker anywhere, odd tool name, no thread id, broken JSON: still only a log line.
 mkdir "$TMP/other" && git -C "$TMP/other" init -q
-jq -n --arg cwd "$TMP/other" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}' | bash "$REPO/hooks/notify.sh" codex-permission
-sleep 1
-total 7
-grep -q 'codex-permission no-marker' "$GROKBOT_HOOKS_DIR/notify.log" || { echo 'FAIL: no-marker not logged'; exit 1; }
-# A missing marker for a known worktree still pings through the marker map.
+codex_perm "$(jq -n --arg cwd "$TMP/other" '{cwd:$cwd,tool_name:"Bash;$(id)\nsecond line",tool_input:{command:"ls"}}')"
+codex_perm 'not json at all'
+# A removed marker with a map entry does not ping either.
 rm "$TMP/work/.t3-callback"
-approve codex-permission "$(jq -n --arg cwd "$TMP/work" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}')"
-total 8
+codex_perm "$(jq -n --arg cwd "$TMP/work" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}')"
 printf 'test\n' > "$TMP/work/.t3-callback"
+sleep 1                                  # a stray background sender would show up here
+total 4
+[ "$(grep -c 'codex-permission local-only' "$GROKBOT_HOOKS_DIR/notify.log")" = "$((log_before + 5))" ] || { echo 'FAIL: codex-permission log lines'; exit 1; }
+grep -q 'codex-permission local-only tool=Bash thread=tid-perm-1$' "$GROKBOT_HOOKS_DIR/notify.log" || { echo 'FAIL: codex log line'; exit 1; }
+grep -q 'codex-permission local-only tool=mcp__t3_code_direct__delegate_task thread=tid-perm-2$' "$GROKBOT_HOOKS_DIR/notify.log" || { echo 'FAIL: delegate_task log line'; exit 1; }
+grep -q 'codex-permission local-only tool=Bashid thread=none$' "$GROKBOT_HOOKS_DIR/notify.log" || { echo 'FAIL: tool name not sanitized'; exit 1; }
+grep -q 'codex-permission local-only tool=none thread=none$' "$GROKBOT_HOOKS_DIR/notify.log" || { echo 'FAIL: bad JSON log line'; exit 1; }
+! grep -q 'SECRET_TOKEN\|abc123\|rm -rf\|Remove the build\|private brief\|codex-permission no-marker\|codex-permission bot=' "$GROKBOT_HOOKS_DIR/notify.log" || { echo 'FAIL: codex details logged or routed'; exit 1; }
+# The marker map, registry, state and approval files and the worktrees are byte for byte the same
+# (the removed-and-restored .t3-callback has the same content).
+[ "$(files_snapshot)" = "$state_before" ] || { echo 'FAIL: codex-permission wrote files'; diff <(echo "$state_before") <(files_snapshot); exit 1; }
+[ "$(cat "$TMP/work/.t3-status")" = 'milestone build running' ] || { echo 'FAIL: codex-permission touched the status file'; exit 1; }
+# Positive control: Claude Notification still sends after the Codex prompts.
+approve claude-notify "$(jq -n --arg cwd "$TMP/work" '{cwd:$cwd,notification_type:"permission_prompt",message:"Claude needs your permission to use Bash"}')"
+total 5
+[ "$(last .harness)" = claude-notify ] || { echo 'FAIL: claude-notify after codex'; exit 1; }
 
 # ---- Sweep stall fallback ------------------------------------------------------------------
 before_total=$(wc -l < "$CALLS" | tr -d ' ')
@@ -315,16 +329,15 @@ printf 'done atoll' > "$N/.atoll-status"
 turn_end; sent 5 newbot 'needs_input new' 'new wins over .atoll'
 rm "$N/.atoll" "$N/.atoll-status"
 # Approval prompts find the new marker from a subdirectory and leave the status files alone.
-approve codex-permission "$(jq -n --arg cwd "$N/sub" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}')"
-sent 6 newbot 'needs_input approval Bash: ls' 'approval'
+codex_perm "$(jq -n --arg cwd "$N/sub" '{cwd:$cwd,tool_name:"Bash",tool_input:{command:"ls"}}')"   # local log only
 approve claude-notify "$(jq -n --arg cwd "$N/sub" '{cwd:$cwd,notification_type:"permission_prompt",message:"Claude needs your permission to use Edit"}')"
-sent 7 newbot 'needs_input approval Claude needs your permission to use Edit' 'approval, notification'
+sent 6 newbot 'needs_input approval Claude needs your permission to use Edit' 'approval, notification'
 [ "$(cat "$N/.t3-status")" = 'needs_input new' ] && [ ! -e "$N/.grokbot-status" ] || { echo 'FAIL: approval touched a status file'; exit 1; }
 # A removed new-name marker is reported through the marker map.
 rm "$N/.t3-callback"
-turn_end; total 8
+turn_end; total 7
 [ "$(last .bot)" = newbot ] && [ "$(last .route)" = map ] || { echo "FAIL: new marker removed: $(tail -n1 "$CALLS")"; exit 1; }
 last .status | grep -q '^worktree_missing ' || { echo "FAIL: new marker removed status: $(last .status)"; exit 1; }
 
 printf 'PASS: .t3-callback/.t3-status (new names, .grokbot names ignored, .atoll order, approval, removed marker)\n'
-printf 'PASS: approval pings (Claude Notification, Codex PermissionRequest, filtering, no dedupe), stall sweep, inherited lock on worker death, concurrency, abandoned lock, waiting, idle, dedupe, urgent repeats, unknown, milestone, byte identity, stale sweep/reset, missing marker\n'
+printf 'PASS: approval pings (Claude Notification sent, Codex PermissionRequest local log only, filtering, no dedupe), stall sweep, inherited lock on worker death, concurrency, abandoned lock, waiting, idle, dedupe, urgent repeats, unknown, milestone, byte identity, stale sweep/reset, missing marker\n'

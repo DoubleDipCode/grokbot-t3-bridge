@@ -85,7 +85,7 @@ You need macOS or Linux with `bash`, `jq`, `git`, `perl`, `shasum` and `curl` on
 
    This copies the scripts to `~/.grokbot-hooks`, then adds `Stop` and `PermissionRequest` entries to `~/.codex/hooks.json` and `Stop` and `Notification` entries to every Claude config dir it finds: `~/.claude`, `$CLAUDE_CONFIG_DIR`, and every other `~/.claude-*` directory that contains a `settings.json` (for example one per provider, set with `CLAUDE_CONFIG_DIR`). See [Configuration](#configuration) to add or replace dirs. It also adds a `grokbot-t3-bridge` entry (`PreInvocation` and `Stop`) to `config/hooks.json` in `~/.gemini` and in every T3 Code Antigravity profile (`~/.t3/userdata/providers/antigravity/*/`); run `./install.sh` again after you add a new Antigravity provider in T3, because each profile has its own hooks file ([Antigravity](docs/hooks.md#antigravity)). It merges into existing JSON without dropping other keys and prints none of their contents. Running it again changes nothing.
 
-3. **Trust the hook in Codex.** Run `codex`, type `/hooks`, and trust the "Notifying Grok Bot" hook. Trust the `PermissionRequest` one as well. Claude Code has no trust step. See [docs/hooks.md](docs/hooks.md).
+3. **Trust the hook in Codex.** Run `codex`, type `/hooks`, and trust the "Notifying Grok Bot" hook. Trust the `PermissionRequest` one as well (it only writes a local log line). Claude Code has no trust step. See [docs/hooks.md](docs/hooks.md).
 
 4. **Create a webhook routine per bot**, named "T3 callback", using [templates/routine-prompt.md](templates/routine-prompt.md) as its prompt. In Grok Bot, copy its URL and Authorization header from the routine panel. In OpenBot, create a webhook routine and copy its URL and signing secret; see [templates/openbot-routine-prompt.md](templates/openbot-routine-prompt.md). See [docs/grokbot-side.md](docs/grokbot-side.md).
 
@@ -200,23 +200,22 @@ So the routine can go straight to `t3_thread_read` with `thread_id` and answer "
 
 ## Per-bot options
 
-Two optional lines in `~/.grokbot-hooks/<bot>.env` stop pings that only add noise. Both are off by default. Each line must be exactly as shown (no `export`, quotes, spaces or trailing comment). `set-webhook.sh` rewrites the file, so add the lines again after you run it.
+An optional line in `~/.grokbot-hooks/<bot>.env` stops pings that only add noise. It is off by default. The line must be exactly as shown (no `export`, quotes, spaces or trailing comment). `set-webhook.sh` rewrites the file, so add the line again after you run it. The old `GROKBOT_INSTANT_APPROVAL=0` line is ignored. `codex-permission` only logs locally ([Codex permission requests](docs/hooks.md#codex-permission-requests-are-local-only)).
 
 | Line | What it stops | What still arrives | Use it when |
 | --- | --- | --- | --- |
-| `GROKBOT_INSTANT_APPROVAL=0` | The instant `codex-permission` pings. | `claude-notify` pings, and the [pending-approvals sweep](#delegated-sub-threads-and-t3s-own-list-of-pending-approvals) for requests that really wait in T3. [Limits](docs/hooks.md#turning-off-the-instant-codex-pings-for-one-bot). | The bot's T3 threads run in Auto mode, where this hook also fires for requests that T3 approves itself. |
 | `GROKBOT_SKIP_WORKTREE_MISSING=1` | Every [`worktree_missing`](#actionable-status-and-stall-checks) ping, from sweeps and from turn ends. Without it, the sweep already stays quiet for [removals on purpose](docs/hooks.md#removed-worktrees-only-open-work-is-reported). | Pings for worktrees that still have their marker. [Limits](docs/hooks.md#turning-off-worktree_missing-pings-for-one-bot). | A cleanup removes many worktrees, and each one would wake the bot. |
 
 ## Approval-prompt pings
 
-A thread blocked on a permission prompt has not ended its turn, so Stop never fires. Two more hooks ping the bot while the prompt is open, with status `needs_input approval <summary>`:
+A thread that waits for permission has not ended its turn, so the Stop hook has not run.
 
-- **Claude Code:** the `Notification` event (`notify.sh claude-notify`), for permission and input prompts. Other notification types are ignored.
-- **Codex:** the `PermissionRequest` event (`notify.sh codex-permission`). Trust it once in `codex` under `/hooks`, like the Stop hook. Codex's `notify` setting cannot do this: it only supports `agent-turn-complete`.
+- **Claude Code** sends `needs_input approval <summary>` through the `Notification` hook (`notify.sh claude-notify`) for permission and input prompts. It ignores other notification types.
+- **Codex** can fire `PermissionRequest` before it automatically approves a tool call. The hook (`notify.sh codex-permission`) logs only the tool name and T3 thread ID in `notify.log`. The [pending-approvals sweep](#delegated-sub-threads-and-t3s-own-list-of-pending-approvals) reports requests that T3 still lists as pending for at least 3 minutes by default. Codex outside T3 gets no approval alert.
 
-`install.sh` registers them: `Notification` in every Claude config dir it finds (see [Configuration](#configuration)) and `PermissionRequest` in `~/.codex/hooks.json`. It also registers the `UserPromptSubmit` turn-start hooks for [dead turns](#dead-turns); like every Codex hook, the Codex one must be trusted in `/hooks`. These pings always send (no dedupe) and never write the status file. A bot cannot answer the prompt; it should tell the human.
+`install.sh` registers `Notification` in each Claude config directory and `PermissionRequest` in `~/.codex/hooks.json`. It also registers `UserPromptSubmit` for [dead turns](#dead-turns). Trust each Codex hook in `/hooks`.
 
-A bot can turn off the instant Codex pings: see [Per-bot options](#per-bot-options).
+The sweep runs after Stop events and when a scheduler runs `notify.sh --sweep`. The threshold determines eligibility. Delivery depends on the next sweep.
 
 As a fallback, the sweep sends `stalled <N>m approval? <status>` when a harness is running in a marked worktree but nothing has changed for `GROKBOT_STALL_MINUTES` (default 45). Details: [docs/hooks.md](docs/hooks.md#approval-prompt-pings).
 
@@ -225,7 +224,7 @@ As a fallback, the sweep sends `stalled <N>m approval? <status>` when a harness 
 A builder that a bot's thread starts with `delegate_task` (or any thread a bot launches without writing `.t3-callback`) has no marker, so the hooks above used to log `no-marker` and stay silent. Two things close that gap:
 
 - **Routing.** An approval ping from a worktree with no marker asks T3 who the thread's parent is (`lineage.parentThreadId`, the same value `t3 thread show --json` calls `parentThreadId`) and walks up to the first ancestor whose worktree has a marker (or whose thread id the registry already knows). That ancestor's bot gets the ping, with `route: "parent"`, `sub_thread_id`, `sub_thread_title` and `parent_thread_id`. A thread that an agent launched over MCP and that has no bot-owned ancestor goes to the bot that last worked in the same T3 project (`route: "project"`). Threads you start yourself in the T3 window never take that fallback. Turn off with `GROKBOT_ROUTE_PARENT=0` / `GROKBOT_ROUTE_PROJECT=0`.
-- **Pending approvals sweep.** T3 itself keeps every approval prompt and question that is still waiting for a human. The sweep reads that list (read-only) and pings once per request for anything older than `GROKBOT_APPROVAL_MINUTES` (default 10), as `stalled <N>m approval_pending <kind>`, for marked threads and routed sub-threads alike. This also catches a prompt that no hook reported. It sends at most 5 pings per run and retries a failed send or lookup twice. `GROKBOT_REGISTRY=0` turns both off.
+- **Pending approvals sweep.** T3 itself keeps every approval prompt and question that is still waiting for a human. The sweep reads that list (read-only) and pings once per request for requests pending for at least `GROKBOT_APPROVAL_MINUTES` minutes (default 3), as `stalled <N>m approval_pending <kind>`, for marked threads and routed sub-threads alike. This also catches a prompt that no hook reported. It sends at most 5 pings per run and retries a failed send or lookup twice. `GROKBOT_REGISTRY=0` turns both off.
 
 - **Failed runs.** T3 can mark a run `failed` when the provider session never opens (for example Antigravity is not signed in). No hook fires then, so the sweep sends the thread's bot one `failed open_failed <provider>: <message>` ping per run (`failed run_failed ...` for a run that started, unless a delivered turn-end or `turn_died` ping already reported that turn), with `harness: "t3-run"`. The first sweep only records failures that already exist. `GROKBOT_RUN_FAILURES=0` turns it off. Details: [docs/hooks.md](docs/hooks.md#failed-t3-runs).
 
@@ -253,7 +252,7 @@ The first word of `.t3-status` controls delivery:
 | `stalled <minutes>m <original status>` | Sweep alert after 45 minutes without status changes or successful pings, if no harness is running. One attempt per status revision. |
 | `stalled <N>m turn_died <last status>` | Sweep alert: a turn started (turn-start hook) but never ended (no Stop), and no harness is left in the worktree, for at least 45 minutes. Sent whatever the old status was, `done` and `waiting` included, once per dead turn. Treat it like `failed`. See [dead turns](#dead-turns). |
 | `stalled <N>m approval? <original status>` | Sweep alert when a harness *is* running but nothing has changed for N minutes; it may be blocked on an approval prompt. See [the stall fallback](docs/hooks.md#stall-fallback-in-the-sweep). |
-| `needs_input approval ...` | Not a status-file value: the approval hooks send it mid-turn. Always sent, no dedupe, status file untouched. |
+| `needs_input approval ...` | The Claude Notification hook sends this mid-turn for each prompt. It leaves the status file unchanged. |
 | `failed open_failed <provider>: <message>` | Sweep alert (`harness: "t3-run"`): T3 marked a run failed because the provider session never opened. Once per run; relaunch on another model. Also `failed run_failed ...` for a started run no Stop hook reported. See [Failed T3 runs](docs/hooks.md#failed-t3-runs). |
 | `stalled <N>m approval_pending <kind>` | Sweep alert from T3's own list: a request (`command`, `user_input`, ...) has waited N minutes (at least `GROKBOT_APPROVAL_MINUTES`) for a human. Once per request. |
 | Any other word | Send for compatibility. This includes `continuing`, `turn_ended_no_status`, and `worktree_missing`. |
@@ -349,7 +348,7 @@ Everything works with no configuration. To change a default, copy [examples/conf
 | `GROKBOT_T3_CLI` | The `t3` command used to check threads (default `$T3CODE_CLI_PATH`, then `~/.t3/bin/t3`). |
 | `GROKBOT_T3_DB`, `GROKBOT_T3_DB_LOOKUP` | T3's state database for the Codex lookup, the sub-thread routing and the pending-approvals sweep; `GROKBOT_T3_DB_LOOKUP=0` never reads it. |
 | `GROKBOT_ROUTE_PARENT`, `GROKBOT_ROUTE_PROJECT` | `0` turns off routing a marker-less thread to its parent thread's bot, or to its project's bot. |
-| `GROKBOT_APPROVAL_MINUTES` | Minutes a request may wait in T3 before the sweep pings (default `10`, `0` turns the sweep part off). |
+| `GROKBOT_APPROVAL_MINUTES` | Minutes a request may wait in T3 before the sweep pings (default `3`, `0` turns the sweep part off). |
 
 Precedence: a real (non-empty) environment variable, then the config file, then the default. `notify.sh`, including `--sweep` under launchd, `install.sh` and `uninstall.sh` all read it.
 
@@ -375,7 +374,7 @@ Precedence: a real (non-empty) environment variable, then the config file, then 
 
 **One thread per task, and threads don't delete their own worktree.** A harness session keeps the working directory it started in. If you reuse a thread for a new task in a new worktree, its turns still end in the old path, so the hook looks for the marker in the wrong place. And a thread that runs `git worktree remove` on its own worktree deletes the marker before its turn ends. The bot removes the worktree after the thread's final turn instead. See [docs/grokbot-side.md](docs/grokbot-side.md).
 
-**Use full-access threads for bot work.** A thread in approval-required mode that stops on a permission prompt has not ended its turn, so Stop does not fire, and the bot cannot approve the prompt. The `Notification` (Claude) and `PermissionRequest` (Codex) hooks ping the bot with `needs_input approval ...` while the prompt is open so a human hears about it, and the sweep sends `stalled <N>m approval? ...` as a fallback. Bots should still launch full-access threads in a worktree. See [approval-prompt pings](docs/hooks.md#approval-prompt-pings).
+**Use full-access threads for bot work.** A thread in approval-required mode that stops on a permission prompt has not ended its turn, so Stop does not fire, and the bot cannot approve the prompt. The `Notification` (Claude) hook pings the bot with `needs_input approval ...` while the prompt is open so a human hears about it. The Codex `PermissionRequest` hook only logs locally; T3's own list of pending requests is reported as `stalled <N>m approval_pending <kind>` after 3 minutes, and the stall sweep sends `stalled <N>m approval? ...` as a fallback. Bots should still launch full-access threads in a worktree. See [approval-prompt pings](docs/hooks.md#approval-prompt-pings).
 
 ## Limits
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # shellcheck disable=SC2016 # Single-quoted expressions are jq programs.
-# Actionable Stop notifications, approval-prompt pings (claude-notify, codex-permission; an unmarked
-# sub-thread is routed to its parent thread's bot), a sweep over T3's pending approvals,
+# Actionable Stop notifications, approval-prompt pings (claude-notify; an unmarked sub-thread is routed
+# to its parent thread's bot; codex-permission only writes a local log line), a sweep over T3's pending approvals,
 # turn-start bookkeeping (claude-start, codex-start, antigravity-start; sends nothing) and --sweep, which
 # checks saved worktrees for stalls (a dead turn, no harness, or a running harness gone quiet). The sweep
 # also reports T3 runs that failed without any hook firing (sweep_runs).
@@ -25,6 +25,22 @@ case "$HARNESS" in
     fi ;;
 esac
 [ -d "$DIR" ] || exit 0  # not installed
+# Codex PermissionRequest (codex-permission): write one local log line and stop. In T3 this hook also
+# fires for requests that T3 or Codex then approves itself (Auto mode, MCP tools such as
+# mcp__t3_code_direct__delegate_task), so an instant ping was mostly noise. Nothing is sent: no webhook,
+# no OpenBot, no Atoll, no thread registry or T3 lookup, no state files. A request that really waits for
+# a human in T3 is still reported by the pending-approvals sweep (sweep_approvals). The log line holds
+# only the tool name and the T3 thread id, never the command or its arguments.
+if [ "$HARNESS" = codex-permission ]; then
+  umask 077
+  INPUT="$(cat 2>/dev/null)"
+  _tool="$(printf '%s' "$INPUT" | "$(command -v jq 2>/dev/null || echo /usr/bin/jq)" -r '.tool_name | strings' 2>/dev/null \
+    | head -n 1 | tr -cd 'A-Za-z0-9_.:-' | head -c 120)"
+  _thread="$(printf '%s' "${T3CODE_THREAD_ID:-}" | tr -cd 'A-Za-z0-9_-' | head -c 80)"
+  echo "$(date '+%Y-%m-%dT%H:%M:%S%z') codex-permission local-only tool=${_tool:-none} thread=${_thread:-none}" \
+    >> "$DIR/notify.log" 2>/dev/null
+  exit 0
+fi
 # Optional local config ($DIR/config, KEY=value lines, parsed and never sourced). Real environment
 # variables win over it. Also read for --sweep under launchd, which has no shell profile.
 # config-lib.sh is installed next to this script; without it only environment variables apply.
@@ -36,8 +52,8 @@ case "$STALE" in *[!0-9]*|'') STALE=7200 ;; esac
 STALL_MINUTES="${GROKBOT_STALL_MINUTES:-45}"
 case "$STALL_MINUTES" in *[!0-9]*|'') STALL_MINUTES=45 ;; esac
 # Minutes a request may wait in T3 (a pending approval or question) before the sweep pings. 0 = never.
-APPROVAL_MINUTES="${GROKBOT_APPROVAL_MINUTES:-10}"
-case "$APPROVAL_MINUTES" in *[!0-9]*|'') APPROVAL_MINUTES=10 ;; esac
+APPROVAL_MINUTES="${GROKBOT_APPROVAL_MINUTES:-3}"
+case "$APPROVAL_MINUTES" in *[!0-9]*|'') APPROVAL_MINUTES=3 ;; esac
 APPROVAL_MINUTES=$((10#$APPROVAL_MINUTES))
 LOG="$DIR/notify.log"
 MAP="$DIR/markers.tsv"   # worktree<TAB>bot, so a removed or switched worktree can still be reported
@@ -727,7 +743,7 @@ sweep() {
 }
 
 # sweep_approvals: T3 knows every request that is waiting for a human (an approval prompt or a
-# question). Any such request older than GROKBOT_APPROVAL_MINUTES (default 10) gets one ping per
+# question). Any such request older than GROKBOT_APPROVAL_MINUTES (default 3) gets one ping per
 # request, so a prompt that no hook reported (hook not registered, marker missing, harness not
 # running the hook) is still noticed. The bot comes from the thread's own marker, else its parent
 # thread's, else the project's (registry_route). Sent as `stalled <N>m approval_pending <kind>`.
@@ -1049,13 +1065,13 @@ locked_worker() {
   ' "$STATE/lock" /bin/bash "$0" --worker "$HARNESS" "$CURRENT" "$MESSAGE" "$SESSION_ID" "$TRANSCRIPT_PATH" "$CWD"
 }
 
-# Approval prompts: claude-notify (Claude Code Notification) and codex-permission (Codex
-# PermissionRequest). Always ping, never dedupe, never write the status file or the dedupe
-# cache. Runs without the sweep lock so the ping is not queued behind a sweep.
+# Approval prompts: claude-notify (Claude Code Notification). Always ping, never dedupe, never write
+# the status file or the dedupe cache. Runs without the sweep lock so the ping is not queued behind a
+# sweep. codex-permission (Codex PermissionRequest) never gets here: it only logs, at the top.
 approval_summary() {
   # Sets SUMMARY (one line, 200 bytes at most) and MESSAGE. Returns 1 for notifications that
   # are not about approval or input, which are ignored.
-  local type tool detail
+  local type detail
   case "$HARNESS" in
     claude-notify)
       type="$(printf '%s' "$INPUT" | "$JQ" -r '.notification_type | strings' 2>/dev/null)"
@@ -1074,12 +1090,7 @@ approval_summary() {
       fi
       SUMMARY="${detail:-$MESSAGE}"
       ;;
-    codex-permission)
-      tool="$(printf '%s' "$INPUT" | "$JQ" -r '.tool_name | strings' 2>/dev/null)"
-      detail="$(printf '%s' "$INPUT" | "$JQ" -r '.tool_input | if type=="object" then (.description // .command // "" | if type=="array" then join(" ") else tostring end) else "" end' 2>/dev/null)"
-      MESSAGE="$tool${detail:+: $detail}"
-      SUMMARY="$MESSAGE"
-      ;;
+    *) return 1 ;;
   esac
   SUMMARY="$(printf '%s' "$SUMMARY" | tr '\n\r\t' '   ' | head -c 200)"
   [ -n "$SUMMARY" ] || SUMMARY="(no details)"
@@ -1118,12 +1129,6 @@ approval() {
       echo "$TS $HARNESS no-marker $top" >> "$LOG"
       exit 0
     fi
-  fi
-  # Per-bot opt-out: GROKBOT_INSTANT_APPROVAL=0 in <bot>.env drops instant Codex permission pings
-  # (T3 Auto mode approves most of them itself); the sweep still reports requests really pending in T3.
-  if [ "$HARNESS" = codex-permission ] && grep -qx 'GROKBOT_INSTANT_APPROVAL=0' "$DIR/$bot.env" 2>/dev/null; then
-    echo "$TS $bot codex-permission skipped (instant approvals off)" >> "$LOG"
-    exit 0
   fi
   BOT="$bot"
   ROOT="$root"
@@ -1231,7 +1236,7 @@ if [ "$HARNESS" != --sweep ]; then
   esac
   [ -n "$CWD" ] || CWD="$PWD"
   case "$HARNESS" in
-    claude-notify|codex-permission)
+    claude-notify)
       # Background everything, including the filtering, so the harness never waits on us.
       ( approval </dev/null >/dev/null 2>&1 & ) >/dev/null 2>&1
       exit 0 ;;

@@ -19,8 +19,11 @@ is needed.
 }
 ```
 
-To be pinged when Codex is about to ask for approval, add a `PermissionRequest`
-handler next to Stop. It prints no decision, so Codex still shows its normal prompt:
+`install.sh` also adds a `PermissionRequest` handler next to Stop. It sends no
+ping: it writes one local `notify.log` line (tool name and T3 thread id only) and
+prints no decision, so Codex still shows its normal prompt. In T3, a request that
+really waits for a human is reported by the pending-approvals sweep after 3
+minutes ([details](hooks.md#codex-permission-requests-are-local-only)):
 
 ```json
 {
