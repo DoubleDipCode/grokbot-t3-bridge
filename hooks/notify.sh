@@ -110,6 +110,20 @@ status_file() {
   elif [ -f "$1/.atoll-status" ]; then printf '%s' "$1/.atoll-status"
   else printf '%s' "$1/.t3-status"; fi
 }
+# Skip waking the bot for open Atoll asks (`needs_input atoll-ask <url>` on line 1), unless a
+# field from $4 onward is the exact word `notify`.
+is_skipped_atoll_ask() {
+  printf '%s' "$1" | awk 'BEGIN { rc = 1 }
+    NR == 1 {
+      sub(/\r$/, "")
+      if ($1 == "needs_input" && $2 == "atoll-ask") {
+        rc = 0
+        for (i = 4; i <= NF; i++) if ($i == "notify") { rc = 1; break }
+      }
+      exit
+    }
+    END { exit rc }'
+}
 
 # Atoll (docs/atoll.md). Optional: without atoll-lib.sh next to this script every ping goes direct.
 # shellcheck source=hooks/atoll-lib.sh
@@ -566,6 +580,14 @@ if [ "$HARNESS" = sweep ] && has_marker "$ROOT" && turn_open "$KEY"; then
 fi
 if [ -n "$TURN_DEAD" ]; then
   : # STATUS is final
+elif is_skipped_atoll_ask "$STATUS"; then
+  if [ "$HARNESS" != sweep ] || ! "$JQ" -e --arg status "$STATUS" '.status == $status' "$CACHE" >/dev/null 2>&1; then
+    "$JQ" -n --arg status "$STATUS" --arg transcript "${TRANSCRIPT:-$SAVED_TRANSCRIPT}" --argjson clock "$NOW" \
+      '{status:$status,clock:$clock,transcript:$transcript}' > "$CACHE.tmp" && mv -f "$CACHE.tmp" "$CACHE"
+  fi
+  echo "$TS $HARNESS bot=$BOT skipped atoll-ask $ROOT" >> "$LOG"
+  record_only
+  return 0
 elif [ "$WORD" = waiting ]; then
   [ ! -f "$STATE/$KEY.waiting" ] || { record_only; return 0; }
   if [ ! -f "$CACHE" ]; then

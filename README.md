@@ -247,7 +247,8 @@ The first word of `.t3-status` controls delivery:
 | --- | --- |
 | `waiting <what>` | Skip. The thread must have its own timer or webhook. |
 | `idle` | Send. |
-| `needs_input`, `failed` | Always send, even when repeated. |
+| `needs_input`, `failed` | Always send, even when repeated (except `needs_input atoll-ask <url>` below). |
+| `needs_input atoll-ask <url>` | Skip on Stop and sweep (keeps quiet while the Atoll ask is open; logs `skipped atoll-ask` and updates the dedupe cache and thread registry). Add `notify` after `<url>` on the first line to still send. |
 | `milestone <what>`, `done ...` | Send. |
 | `stalled <minutes>m <original status>` | Sweep alert after 45 minutes without status changes or successful pings, if no harness is running. One attempt per status revision. |
 | `stalled <N>m turn_died <last status>` | Sweep alert: a turn started (turn-start hook) but never ended (no Stop), and no harness is left in the worktree, for at least 45 minutes. Sent whatever the old status was, `done` and `waiting` included, once per dead turn. Treat it like `failed`. See [dead turns](#dead-turns). |
@@ -257,12 +258,12 @@ The first word of `.t3-status` controls delivery:
 | `stalled <N>m approval_pending <kind>` | Sweep alert from T3's own list: a request (`command`, `user_input`, ...) has waited N minutes (at least `GROKBOT_APPROVAL_MINUTES`) for a human. Once per request. |
 | Any other word | Send for compatibility. This includes `continuing`, `turn_ended_no_status`, and `worktree_missing`. |
 
-Except for `needs_input` and `failed`, a status identical to the last successful
+Except for `needs_input` (other than skipped `needs_input atoll-ask`) and `failed`, a status identical to the last successful
 send is skipped. The comparison uses the payload status (up to 2000 bytes),
 including trailing newlines. State is stored per worktree in
-`~/.grokbot-hooks/state/`. Only an HTTP 2xx response updates the sent status and
-clock. Failed requests can be sent again on a later invocation. Skips are logged
-as `skip=waiting` or `skip=duplicate` in `notify.log`.
+`~/.grokbot-hooks/state/`. Normally only an HTTP 2xx response updates the sent status and
+clock, except skipped `needs_input atoll-ask` updates both without a POST so a later real status (even if identical to a status before the ask) still sends. Failed requests can be sent again on a later invocation. Skips are logged
+as `skip=waiting`, `skip=duplicate`, or `skipped atoll-ask` in `notify.log`.
 
 A waiting worktree gets a `stale waiting ...` notification after 7200 seconds
 since its last successful ping. If it has never sent a ping, the first observed
@@ -276,9 +277,9 @@ for completion. Stop-hook checks remain detached. A sweep reads the current mark
 and status files. It does not replay completed work. No check can run while the
 machine is off.
 
-A marked worktree with a status other than `done` or `waiting` gets a
+A marked worktree with a status other than `done`, `waiting`, or `needs_input atoll-ask` (without `notify`) gets a
 `stalled <minutes>m <original status>` ping after `GROKBOT_STALL_MINUTES`
-(default `45`). Age starts at the newer of the status file mtime and the last
+(default `45`). A dead follow-up turn (`turn_died`) still fires even for `needs_input atoll-ask`. Age starts at the newer of the status file mtime and the last
 successful ping. Without a status file, the marker mtime is used. A status edit
 or rewrite resets stall dedupe. Stall attempts are stored beside the delivery
 cache before POST, so even a failed request is not repeated until status changes.

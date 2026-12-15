@@ -62,10 +62,15 @@ brief, a prompt, a log or a command line. I will enter them myself in a terminal
      Content-Type: application/json, plus "Authorization: $GROKBOT_WEBHOOK_AUTH" if set.
      Logs only the HTTP status code to notify.log, never the URL, key or body.
    - Use the leading status word: waiting skips; idle, milestone and done send;
-     needs_input and failed always send. Unknown words (including continuing,
-     turn_ended_no_status and worktree_missing) send for compatibility.
+     needs_input and failed always send — except `needs_input atoll-ask <url>`
+     (exact first two words on line 1), which skips on Stop and sweep, logs
+     `skipped atoll-ask`, and updates the dedupe cache and registry without
+     posting unless the exact word `notify` appears after `<url>` on the first
+     line. Unknown words (including continuing, turn_ended_no_status and
+     worktree_missing) send for compatibility.
    - Cache the last successful HTTP 2xx status per worktree under
-     ~/.grokbot-hooks/state/. Skip byte-identical payload statuses, except
+     ~/.grokbot-hooks/state/ (and update it on skipped `needs_input atoll-ask`
+     so a later real status still pings). Skip byte-identical payload statuses, except
      needs_input and failed. Preserve trailing newlines within the 2000-byte cap.
      Log skips with a reason. Failed sends must not advance this cache.
    - For waiting, send "stale <status>" after 7200 seconds since the last successful

@@ -21,7 +21,7 @@ GROKBOT_ATOLL_SHADOW_BOTS="tidey"
 # GROKBOT_ATOLL_URL=https://atollhq.com
 ```
 
-A turn end that the bot is not pinged for (`waiting`, or the same status again)
+A turn end that the bot is not pinged for (`waiting`, `needs_input atoll-ask <url>` without `notify` after the URL, or the same status again)
 is still sent to Atoll with `deliver: false`, so the execution state stays
 current. The hook sends no `turn_started` event yet.
 

@@ -17,7 +17,7 @@ Run these at the root of this worktree. If you know the issue this work belongs 
 **Before you end every turn,** overwrite `.atoll-status` at the worktree root. The first line is exactly one of `done`, `needs_input` or `failed`. After that, add a short note:
 
 - `done`: the work is finished, the review step has run, and the PR is open. Include the PR URL.
-- `needs_input`: you need a decision. Write the question and the options.
+- `needs_input`: you need a decision. Write the question and the options. (For an open Atoll ask, `needs_input atoll-ask <url>` stays quiet so the bot isn't woken; add `notify` after `<url>` on the first line if the bot still needs to be woken.)
 - `failed`: you are stuck. Write what you tried and what blocked you.
 
 Example:

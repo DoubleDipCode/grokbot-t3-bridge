@@ -132,8 +132,8 @@ What it does, in a worktree with a [marker file](#marker-and-status-files):
 
 **Dead turns in the sweep.** For a marked worktree with an open turn, the sweep takes the later of the turn start and the status file's mtime, and once that is `GROKBOT_STALL_MINUTES` old (default 45, also settable in `~/.grokbot-hooks/config`) it looks for a harness with the same `pgrep`/`lsof` check as below:
 
-- **None running:** one `stalled <N>m turn_died <last status>` ping (`no_status` if there is no status file), whatever the status word is, `done` and `waiting` included. It is recorded as `<key>.turndead` (the turn start time), so each dead turn pings once, even if the status file changes later; a new turn start makes a new dead turn possible. The registry row shows `stalled`.
-- **A harness is running:** nothing new. The existing rules below apply, including `approval?` and the exclusions for `done`, `failed`, `needs_input`, `idle`; `waiting` follows its own reminder. An interrupted turn (Esc fires no Stop) with the session still open is therefore not flagged.
+- **None running:** one `stalled <N>m turn_died <last status>` ping (`no_status` if there is no status file), whatever the status word is, `done`, `waiting`, and `needs_input atoll-ask` included. It is recorded as `<key>.turndead` (the turn start time), so each dead turn pings once, even if the status file changes later; a new turn start makes a new dead turn possible. The registry row shows `stalled`.
+- **A harness is running:** nothing new. The existing rules below apply, including `approval?` and the exclusions for `done`, `failed`, `needs_input`, `idle`, and `needs_input atoll-ask`; `waiting` follows its own reminder. An interrupted turn (Esc fires no Stop) with the session still open is therefore not flagged.
 - **The check fails** (`pgrep` or `lsof` error): no ping.
 
 Worktrees without a recorded turn start (older installs, hooks not registered) behave exactly as before.
@@ -180,7 +180,7 @@ Hooks can miss a prompt (older harness, hook not trusted, config dir not registe
 
 - **No harness running:** `stalled <N>m <original status>`, N being the real age.
 - **A harness is running** in the worktree (or a subdirectory) but it has gone quiet: `stalled <N>m approval? <original status>`. Extra conditions:
-  1. The status word is not `failed`, `needs_input` or `idle` (`done` and `waiting` are excluded for both variants). Those were pinged at turn end, and an idle open session is normal. So `milestone ...`, `continuing`, no status file and other words qualify.
+  1. The status word is not `failed`, `needs_input` or `idle` (`done`, `waiting`, and `needs_input atoll-ask` without `notify` are excluded for both variants). Those were pinged at turn end, and an idle open session or open Atoll ask is normal. So `milestone ...`, `continuing`, no status file and other words qualify. (A dead follow-up turn still triggers `turn_died` even for `needs_input atoll-ask`.)
   2. For `GROKBOT_STALL_MINUTES` none of these changed: any file in the worktree except `.git` and `node_modules` (so build output counts, which spares long builds), the git `index`, `HEAD` and `logs/HEAD`, the newest Claude session log in `~/.claude*/projects/<worktree path>/`, and the transcript path saved by the last Stop ping.
 
 For the `approval?` variant `N` is the threshold ("at least N minutes"), because the age rule can overstate the quiet time. New activity from a running harness clears the revision's stall flag, so a second stall with the same status text pings again. A long task that writes no files and no session log for 45 minutes (a silent test run, say) can still false-positive once; raise `GROKBOT_STALL_MINUTES` for such projects. A thread blocked after a turn that wrote `done` is not flagged by `approval?`; the approval hooks cover that case, and a dead turn is covered by `turn_died`. Harness detection is the `pgrep` plus `lsof` check described in the README; if it fails, the sweep sends neither variant.
@@ -382,6 +382,7 @@ Settings (environment or `~/.grokbot-hooks/config`): `GROKBOT_REGISTRY=0` turns 
 | --- | --- |
 | `done` | The agent says the work is finished. The rest is its note, usually with the PR URL. |
 | `needs_input` | The agent needs a decision. The rest is the question and options. |
+| `needs_input atoll-ask <url>` | Skipped on Stop and sweep while the Atoll ask is open (logs `skipped atoll-ask`, updates dedupe cache and registry; `turn_died` still fires if a follow-up turn dies). Add `notify` after `<url>` on the first line to still send. |
 | `failed` | The agent is stuck. The rest says what blocked it. |
 | `stalled` | No status change or successful ping for 45 minutes (override: `GROKBOT_STALL_MINUTES`), with no running harness. One attempt per revision. |
 | `turn_ended_no_status` | The worktree has a marker but no status file (`.t3-status`). Read the thread. |
@@ -418,6 +419,7 @@ What the log lines mean:
 | `... codexbot worktree_missing dropped (reason) /path` | The worktree was removed on purpose; nothing was sent and the entry is gone. |
 | `... codexbot worktree_missing gh-failed rc=N /path` | `gh` could not answer (`rc=142`: timed out), so the usual ping follows. |
 | `... codexbot worktree_missing skipped /path` | The env file has `GROKBOT_SKIP_WORKTREE_MISSING=1`, so this ping was [not sent](#turning-off-worktree_missing-pings-for-one-bot). Logged once per worktree. |
+| `... <harness> bot=<bot> skipped atoll-ask /path` | Status line 1 starts with `needs_input atoll-ask` (without `notify`), so Stop and sweep skipped the callback while keeping the registry and dedupe cache current. |
 | `... codex-permission local-only tool=<tool> thread=<id>` | A Codex `PermissionRequest` fired. It is [only logged](#codex-permission-requests-are-local-only); nothing was sent. |
 | `... codexbot webhook http=401` | Wrong or missing Authorization value. Run `set-webhook.sh` again. In OpenBot mode (`mode=openbot` at the end of the line): wrong signing secret, or the Mac's clock is more than 5 minutes off. |
 | `... codexbot webhook http=202 result=0 mode=openbot` | OpenBot accepted the callback (`http=200` there: it had that delivery id already). |
