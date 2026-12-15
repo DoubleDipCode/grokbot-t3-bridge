@@ -339,5 +339,128 @@ turn_end; total 7
 [ "$(last .bot)" = newbot ] && [ "$(last .route)" = map ] || { echo "FAIL: new marker removed: $(tail -n1 "$CALLS")"; exit 1; }
 last .status | grep -q '^worktree_missing ' || { echo "FAIL: new marker removed status: $(last .status)"; exit 1; }
 
+# ---- needs_input atoll-ask callback skip ----------------------------------------------------
+rm -rf "$GROKBOT_STATE_DIR" "$GROKBOT_HOOKS_DIR/markers.tsv" "$GROKBOT_HOOKS_DIR"/threads.sqlite*
+: > "$CALLS"
+before_total=0
+export GROKBOT_T3_CLI=/nonexistent GROKBOT_T3_DB_LOOKUP=0 GROKBOT_STALL_MINUTES=45
+A="$TMP/atoll-ask"
+mkdir -p "$A" && git -C "$A" init -q
+A="$(cd "$A" && pwd -P)"
+A_KEY="$(printf '%s' "$A" | shasum -a 256 | awk '{print $1}')"
+printf 'test\n' > "$A/.t3-callback"
+ask_stop() {
+  printf '%s' "$1" > "$A/.t3-status"
+  approve claude "$(jq -n --arg cwd "$A" '{cwd:$cwd}')"
+}
+ask_row() {
+  sqlite3 -batch "$GROKBOT_HOOKS_DIR/threads.sqlite" "SELECT $1 FROM threads WHERE worktree='$A';"
+}
+
+# Stop hook skips needs_input atoll-ask <url>, logs skip, updates registry, leaves .t3-status alone.
+skip_before=$(grep -c "claude bot=test skipped atoll-ask $A$" "$GROKBOT_HOOKS_DIR/notify.log" || true)
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/123'
+total 0
+[ "$(grep -c "claude bot=test skipped atoll-ask $A$" "$GROKBOT_HOOKS_DIR/notify.log" || true)" = "$((skip_before + 1))" ] || { echo 'FAIL: skipped atoll-ask not logged'; exit 1; }
+[ "$(ask_row status_word)" = needs_input ] && [ "$(ask_row state)" = open ] || { echo "FAIL: atoll-ask registry: $(ask_row 'status_word,state')"; exit 1; }
+[ "$(ask_row status_note)" = 'atoll-ask https://atollhq.com/asks/123' ] || { echo "FAIL: atoll-ask note: $(ask_row status_note)"; exit 1; }
+[ -z "$(ask_row started_at)" ] || { echo "FAIL: atoll-ask started_at not cleared: $(ask_row started_at)"; exit 1; }
+[ "$(cat "$A/.t3-status")" = 'needs_input atoll-ask https://atollhq.com/asks/123' ] || { echo 'FAIL: .t3-status modified'; exit 1; }
+
+# Edge cases that still skip on Stop.
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/notify'
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/123 notify-later'
+ask_stop $'needs_input atoll-ask https://atollhq.com/asks/123\nplease notify'
+ask_stop 'needs_input atoll-ask'
+total 0
+
+# Sweep skips aged atoll-ask (both without and with a running quiet harness).
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/123'
+find "$A" -exec touch -t 202001010000 {} +
+jq '.clock = 1' "$GROKBOT_STATE_DIR/$A_KEY.json" > "$GROKBOT_STATE_DIR/$A_KEY.json.tmp"
+mv "$GROKBOT_STATE_DIR/$A_KEY.json.tmp" "$GROKBOT_STATE_DIR/$A_KEY.json"
+GROKBOT_STALE_SECONDS=2 run sweep
+total 0
+grep -q "sweep bot=test skipped atoll-ask $A$" "$GROKBOT_HOOKS_DIR/notify.log" || { echo 'FAIL: sweep skip not logged'; exit 1; }
+[ "$(jq -r '.clock' "$GROKBOT_STATE_DIR/$A_KEY.json")" = 1 ] || { echo 'FAIL: sweep churned cache clock'; exit 1; }
+
+( cd "$A" && exec "$TMP/bin/claude" 300 </dev/null >/dev/null 2>&1 ) &
+fake_ask_harness=$!
+trap 'kill "$fake_harness" "$fake_ask_harness" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+LSOF="$(command -v lsof 2>/dev/null || echo /usr/sbin/lsof)"
+for ((i=0; i<100; i++)); do
+  "$LSOF" -a -d cwd -Fn -p "$fake_ask_harness" 2>/dev/null | grep -q "$A" && break
+  sleep 0.05
+done
+GROKBOT_STALE_SECONDS=2 run sweep
+total 0
+kill "$fake_ask_harness"; wait "$fake_ask_harness" 2>/dev/null || true
+
+# Escape hatch: exact word `notify` from field 4 onward sends (and repeats like any needs_input).
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/123 notify'
+sent 1 test 'needs_input atoll-ask https://atollhq.com/asks/123 notify' 'atoll-ask notify escape hatch'
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/123 notify'
+sent 2 test 'needs_input atoll-ask https://atollhq.com/asks/123 notify' 'atoll-ask notify repeats'
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/123 urgent notify'
+sent 3 test 'needs_input atoll-ask https://atollhq.com/asks/123 urgent notify' 'atoll-ask urgent notify'
+
+# Non-skip cases: each must send.
+ask_stop 'needs_input question'
+sent 4 test 'needs_input question' 'plain needs_input'
+ask_stop 'needs_input approval Bash: ls'
+sent 5 test 'needs_input approval Bash: ls' 'needs_input approval in status file'
+printf 'needs_input atoll-ask https://atollhq.com/asks/123' > "$A/.t3-status"
+approve claude-notify "$(jq -n --arg cwd "$A" '{cwd:$cwd,notification_type:"permission_prompt",message:"Claude needs your permission to use Bash"}')"
+sent 6 test 'needs_input approval Claude needs your permission to use Bash' 'claude-notify during atoll-ask'
+[ "$(cat "$A/.t3-status")" = 'needs_input atoll-ask https://atollhq.com/asks/123' ] || { echo 'FAIL: claude-notify touched .t3-status'; exit 1; }
+ask_stop 'needs_input atoll-asking https://atollhq.com/asks/123'
+sent 7 test 'needs_input atoll-asking https://atollhq.com/asks/123' 'prefix atoll-asking'
+ask_stop $'needs_input\natoll-ask https://atollhq.com/asks/123'
+sent 8 test $'needs_input\natoll-ask https://atollhq.com/asks/123' 'atoll-ask on line 2'
+ask_stop 'failed build broken'
+sent 9 test 'failed build broken' 'failed'
+ask_stop 'done finished'
+sent 10 test 'done finished' 'done'
+ask_stop 'milestone step 1'
+sent 11 test 'milestone step 1' 'milestone'
+ask_stop 'idle'
+sent 12 test 'idle' 'idle'
+
+# Plain stall still fires for non-atoll-ask status.
+printf 'milestone still working' > "$A/.t3-status"
+find "$A" -exec touch -t 202001010000 {} +
+jq '.clock = 1' "$GROKBOT_STATE_DIR/$A_KEY.json" > "$GROKBOT_STATE_DIR/$A_KEY.json.tmp"
+mv "$GROKBOT_STATE_DIR/$A_KEY.json.tmp" "$GROKBOT_STATE_DIR/$A_KEY.json"
+run sweep
+total 13
+last .status | grep -q '^stalled [0-9]*m milestone still working$' || { echo "FAIL: plain stall: $(last .status)"; exit 1; }
+
+# turn_died still fires if a follow-up turn dies while .t3-status is still needs_input atoll-ask <url>.
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/123'
+total 13
+approve claude-start "$(jq -n --arg cwd "$A" '{cwd:$cwd,session_id:"s-ask"}')"
+printf '%s\n' "$(( ($(date +%s) - 100 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$A_KEY.turn_ended"
+printf '%s\n' "$(( ($(date +%s) - 50 * 60) * 1000000 ))" > "$GROKBOT_STATE_DIR/$A_KEY.turn_started"
+find "$A" -exec touch -t 202001010000 {} +
+run sweep
+total 14
+[ "$(last .status)" = 'stalled 50m turn_died needs_input atoll-ask https://atollhq.com/asks/123' ] || { echo "FAIL: turn_died during atoll-ask: $(last .status)"; exit 1; }
+
+# Dedupe and registry recovery after answer (exact same status as before the ask still sends).
+ask_stop 'done PR'
+sent 15 test 'done PR' 'done before ask'
+[ "$(ask_row status_word)" = done ] && [ "$(ask_row state)" = done ] || { echo 'FAIL: done registry before ask'; exit 1; }
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/123'
+total 15
+[ "$(ask_row status_word)" = needs_input ] && [ "$(ask_row state)" = open ] || { echo 'FAIL: ask registry state'; exit 1; }
+ask_stop 'done PR'
+sent 16 test 'done PR' 'same done PR after skipped ask'
+[ "$(ask_row status_word)" = done ] && [ "$(ask_row state)" = done ] || { echo 'FAIL: done registry after ask'; exit 1; }
+ask_stop 'needs_input atoll-ask https://atollhq.com/asks/456'
+total 16
+ask_stop 'done PR #2'
+sent 17 test 'done PR #2' 'done PR #2 after skipped ask'
+
+printf 'PASS: needs_input atoll-ask skip (Stop, sweep, edge cases, notify escape hatch, non-skip, turn_died, dedupe recovery)\n'
 printf 'PASS: .t3-callback/.t3-status (new names, .grokbot names ignored, .atoll order, approval, removed marker)\n'
 printf 'PASS: approval pings (Claude Notification sent, Codex PermissionRequest local log only, filtering, no dedupe), stall sweep, inherited lock on worker death, concurrency, abandoned lock, waiting, idle, dedupe, urgent repeats, unknown, milestone, byte identity, stale sweep/reset, missing marker\n'

@@ -37,7 +37,7 @@ Every brief the bot sends with `t3_thread_launch` ends with [templates/brief-foo
 
 2. **Before ending every turn:** overwrite `.t3-status` with `done`, `needs_input` or `failed` on the first line and a note below.
 
-3. **If it needs a decision:** write `needs_input` and end the turn instead of waiting inside T3. Ending the turn is what fires the hook. A thread that sits and waits never calls back.
+3. **If it needs a decision:** write `needs_input` and end the turn instead of waiting inside T3. Ending the turn is what fires the hook. A thread that sits and waits never calls back. (When the agent uses an Atoll ask and writes `needs_input atoll-ask <url>`, the hook keeps quiet instead of waking the bot unless `notify` follows `<url>` on the first line.)
 
 4. **Writing files:** use the Write/Edit tools, save scripts to a file and run the file, and avoid long shell heredocs. Claude Code's Bash check can stop on a heredoc body that only mentions `rm` ("Dangerous rm operation not ruled out"), even in a full-access thread. See [approval-prompts.md](approval-prompts.md).
 

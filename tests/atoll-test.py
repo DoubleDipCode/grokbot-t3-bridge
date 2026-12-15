@@ -168,6 +168,14 @@ with tempfile.TemporaryDirectory(prefix='grokbot-atoll-') as temp:
     assert not direct and [(e['status'], e['deliver']) for e in atoll_events[1:]] == [
         ('done live', False), ('waiting for review', False)], (direct, atoll_events)
 
+    # needs_input atoll-ask does not wake the bot (deliver: False), unless notify is after the URL.
+    reset()
+    turn('needs_input atoll-ask https://atollhq.com/asks/1')
+    turn('needs_input atoll-ask https://atollhq.com/asks/1 notify')
+    assert not direct and [(e['status'], e['deliver']) for e in atoll_events] == [
+        ('needs_input atoll-ask https://atollhq.com/asks/1', False),
+        ('needs_input atoll-ask https://atollhq.com/asks/1 notify', True)], (direct, atoll_events)
+
     # No route: direct, spooled, and replayed in the same run with fallback_delivered.
     reset()
     mode['atoll'] = 'no_route'
