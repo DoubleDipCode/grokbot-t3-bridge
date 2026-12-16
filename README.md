@@ -329,6 +329,8 @@ Run `bash tests/antigravity-test.sh` for the Antigravity hooks and `bash tests/r
 Run `bash tests/notify-test.sh` (and `tests/registry-test.sh`, `tests/route-test.sh`, `tests/stall-test.sh`, `tests/turn-start-test.sh`, `tests/install-test.sh`, `python3 tests/notify-http-test.py`) for isolated tests with a stub curl. The tests
 use temporary HOME, hooks, and state directories and make no real HTTP requests.
 
+To check installed Codex, Claude Code, and Antigravity hook configs for missing or non-executable `notify.sh` paths on demand, run `~/.grokbot-hooks/notify.sh --doctor` (the periodic sweep also logs `hooks-broken <file> <path>` once per broken entry until repaired by `./install.sh`).
+
 ## Configuration
 
 Everything works with no configuration. To change a default, copy [examples/config.example](examples/config.example) to `~/.grokbot-hooks/config`. It is a plain `KEY=value` file that is parsed, never run as a shell script, so it cannot execute code; only these keys are read and anything else is ignored. `install.sh` never creates, overwrites or deletes it, and it stays out of the repo.
