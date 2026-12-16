@@ -70,12 +70,21 @@ remove_agy_hooks() {
   echo "Removed Grok Bot hooks from $file (backup: $file.bak-grokbot-$STAMP)"
 }
 
-remove_hooks "$HOME/.codex/hooks.json"
+CODEX_HOOKS="$HOME/.codex/hooks.json"
 grokbot_resolve_claude_dirs
+grokbot_resolve_antigravity_dirs
+grokbot_assert_under_root "$CODEX_HOOKS"
+for dir in ${CLAUDE_DIRS[@]+"${CLAUDE_DIRS[@]}"}; do
+  grokbot_assert_under_root "$dir/settings.json"
+done
+for dir in ${ANTIGRAVITY_DIRS[@]+"${ANTIGRAVITY_DIRS[@]}"}; do
+  grokbot_assert_under_root "$dir/config/hooks.json"
+done
+
+remove_hooks "$CODEX_HOOKS"
 for dir in ${CLAUDE_DIRS[@]+"${CLAUDE_DIRS[@]}"}; do
   remove_hooks "$dir/settings.json"
 done
-grokbot_resolve_antigravity_dirs
 for dir in ${ANTIGRAVITY_DIRS[@]+"${ANTIGRAVITY_DIRS[@]}"}; do
   remove_agy_hooks "$dir/config/hooks.json"
 done

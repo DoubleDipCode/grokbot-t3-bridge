@@ -15,6 +15,11 @@
 # grokbot_resolve_antigravity_dirs
 #   Fills the array ANTIGRAVITY_DIRS with the Antigravity "gemini dirs" (the parents of config/hooks.json)
 #   and ANTIGRAVITY_DIRS_MISSING with explicitly named ones that do not exist.
+#
+# grokbot_assert_under_root <path>
+#   When GROKBOT_ALLOWED_ROOT is set and non-empty, resolves both GROKBOT_ALLOWED_ROOT and <path>
+#   to physical paths (without GNU realpath -m) and exits 1 with a message on stderr if <path>
+#   escapes GROKBOT_ALLOWED_ROOT. No-op when GROKBOT_ALLOWED_ROOT is unset or empty.
 
 GROKBOT_CONFIG_KEYS="GROKBOT_CLAUDE_DIRS GROKBOT_EXTRA_CLAUDE_DIRS GROKBOT_ANTIGRAVITY_DIRS GROKBOT_EXTRA_ANTIGRAVITY_DIRS GROKBOT_RUN_FAILURES GROKBOT_STALL_MINUTES GROKBOT_STALE_SECONDS GROKBOT_STATE_DIR GROKBOT_REGISTRY GROKBOT_SUMMARY_MAX GROKBOT_T3_CLI GROKBOT_T3_DB GROKBOT_T3_DB_LOOKUP GROKBOT_ROUTE_PARENT GROKBOT_ROUTE_PROJECT GROKBOT_APPROVAL_MINUTES GROKBOT_ATOLL_URL GROKBOT_ATOLL_ORG GROKBOT_ATOLL_LIVE_BOTS GROKBOT_ATOLL_SHADOW_BOTS GROKBOT_ATOLL_KEY_FILE"
 
@@ -162,5 +167,103 @@ grokbot_resolve_antigravity_dirs() {
     fi
   fi
   unset -f grokbot__add_agy_dir
+  return 0
+}
+
+grokbot_assert_under_root() {
+  local allowed="${GROKBOT_ALLOWED_ROOT:-}" target="${1:-}" root cur suffix base resolved_cur resolved part
+  local -a parts=()
+  [ -n "$allowed" ] || return 0
+  case "$allowed" in
+    *$'\n'*)
+      echo "error: GROKBOT_ALLOWED_ROOT contains a newline" >&2
+      exit 1
+      ;;
+  esac
+  case "$target" in
+    *$'\n'*)
+      echo "error: refusing path containing a newline" >&2
+      exit 1
+      ;;
+  esac
+  root="$(cd -P -- "$allowed" 2>/dev/null && pwd -P && printf x)" || {
+    echo "error: GROKBOT_ALLOWED_ROOT does not exist or is not a directory: $allowed" >&2
+    exit 1
+  }
+  root="${root%$'\nx'}"
+  case "$root" in
+    *$'\n'*)
+      echo "error: resolved GROKBOT_ALLOWED_ROOT contains a newline" >&2
+      exit 1
+      ;;
+  esac
+  [ -n "$target" ] || {
+    echo "error: empty path is outside GROKBOT_ALLOWED_ROOT ($root)" >&2
+    exit 1
+  }
+  case "$target" in
+    /*) cur="$target" ;;
+    *) cur="$PWD/$target" ;;
+  esac
+  while [ "$cur" != / ] && [ "${cur%/}" != "$cur" ]; do
+    cur="${cur%/}"
+  done
+  suffix=""
+  while [ ! -e "$cur" ] && [ ! -L "$cur" ]; do
+    [ "$cur" != / ] || break
+    base="${cur##*/}"
+    suffix="/$base$suffix"
+    if [ "$cur" = "/$base" ]; then
+      cur="/"
+    else
+      cur="${cur%/*}"
+    fi
+  done
+  if [ -d "$cur" ]; then
+    resolved_cur="$(cd -P -- "$cur" 2>/dev/null && pwd -P && printf x)" || {
+      echo "error: cannot resolve directory $cur" >&2
+      exit 1
+    }
+    resolved_cur="${resolved_cur%$'\nx'}"
+  elif [ -L "$cur" ] || [ -e "$cur" ]; then
+    resolved_cur=""
+    if [ -e "$cur" ]; then
+      resolved_cur="$(perl -MCwd=abs_path -e 'my $p = abs_path($ARGV[0]); print "$p\nx" if defined $p' "$cur" 2>/dev/null || true)"
+      resolved_cur="${resolved_cur%$'\nx'}"
+    fi
+    if [ -z "$resolved_cur" ]; then
+      echo "error: cannot safely resolve path $target (broken symlink or inaccessible: $cur)" >&2
+      exit 1
+    fi
+  else
+    echo "error: cannot resolve path $target" >&2
+    exit 1
+  fi
+  case "$resolved_cur" in
+    *$'\n'*)
+      echo "error: refusing resolved path containing a newline: $target" >&2
+      exit 1
+      ;;
+  esac
+  [ "$resolved_cur" != / ] || resolved_cur=""
+  resolved=""
+  IFS=/ read -r -a parts <<< "$resolved_cur$suffix"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    case "$part" in
+      ''|'.') continue ;;
+      '..') resolved="${resolved%/*}" ;;
+      *) resolved="$resolved/$part" ;;
+    esac
+  done
+  [ -n "$resolved" ] || resolved="/"
+  if [ "$root" != / ]; then
+    case "$resolved" in
+      "$root"|"$root"/*) ;;
+      *)
+        echo "error: refusing path outside GROKBOT_ALLOWED_ROOT ($root): $target (resolved: $resolved)" >&2
+        exit 1
+        ;;
+    esac
+  fi
   return 0
 }

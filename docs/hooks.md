@@ -71,6 +71,8 @@ Claude Code reads hooks from `~/.claude/settings.json`. `install.sh` adds:
 
 `install.sh` also adds the `Notification` event (command `notify.sh claude-notify`) and the `UserPromptSubmit` event (command `notify.sh claude-start`, see [Turn-start hook](#turn-start-hook)) and writes all three entries to every Claude config dir it finds: `~/.claude`, `$CLAUDE_CONFIG_DIR` when set, and every other `~/.claude-*` directory that contains a `settings.json` (for example one per provider, each launched with its own `CLAUDE_CONFIG_DIR`). To name other dirs, or to replace the list, set `GROKBOT_EXTRA_CLAUDE_DIRS` or `GROKBOT_CLAUDE_DIRS` in the environment or in `~/.grokbot-hooks/config` (see the [README](../README.md#configuration)). Existing keys such as `env` are merged, never dropped or printed. See [Approval-prompt pings](#approval-prompt-pings).
 
+`install.sh` also repairs stale or mismatched bridge hook commands (for example pointing at a removed `notify.sh` path) in place while keeping foreign handlers untouched, and removes stale duplicates when a valid entry already exists.
+
 Review the command in `/hooks`. Claude also provides `last_assistant_message`;
 older versions may omit it. This setup does not register StopFailure or interrupt hooks.
 
@@ -81,7 +83,7 @@ Google's Antigravity CLI (`agy`) reads hooks from `<gemini dir>/config/hooks.jso
 - **Plain `agy`:** `~/.gemini/config/hooks.json`.
 - **T3 Code:** T3 runs `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` in the worktree. The profile is `${T3CODE_HOME:-~/.t3}/userdata/providers/antigravity/<hash>/`, one per Antigravity provider instance, so its hooks file is `<profile>/config/hooks.json`. T3 does not link your `~/.gemini` hooks into the profile and never overwrites that file. Each profile therefore needs its own entry. `install.sh` writes to `~/.gemini` (when it exists) and to every profile dir it finds. **Run `./install.sh` again after you add a new Antigravity provider in T3.** Until you do, the sweep logs `antigravity-hooks-missing <profile dir>` once for that profile. A running session reads the file when it starts, so a session that was already open picks the hooks up on its next session, not before.
 
-`hooks.json` is a JSON object keyed by hook name. `install.sh` adds one key, `grokbot-t3-bridge`, and keeps every other key as it is (it backs the file up first, and checks each event on its own: a handler ending in `grokbot-hooks/notify.sh antigravity-start` under `PreInvocation`, and one ending in `grokbot-hooks/notify.sh antigravity` under `Stop`, under any hook name. Only a missing one is appended to the lists under `grokbot-t3-bridge`; other handlers and events there are kept, and a file that has both is left alone). `uninstall.sh` removes the handlers again and the key when nothing is left in it.
+`hooks.json` is a JSON object keyed by hook name. `install.sh` adds one key, `grokbot-t3-bridge`, and keeps every other key as it is (it backs the file up first, and checks each event on its own: a handler ending in `grokbot-hooks/notify.sh antigravity-start` under `PreInvocation`, and one ending in `grokbot-hooks/notify.sh antigravity` under `Stop`, under any hook name. A missing event is appended under `grokbot-t3-bridge`, a stale or mismatched bridge path is repaired in place while keeping foreign handlers untouched, stale duplicates alongside a valid handler are pruned, and a file that already has valid entries for both is left alone). `uninstall.sh` removes the handlers again and the key when nothing is left in it.
 
 ```json
 {
@@ -419,6 +421,7 @@ What the log lines mean:
 | `... codexbot worktree_missing gh-failed rc=N /path` | `gh` could not answer (`rc=142`: timed out), so the usual ping follows. |
 | `... codexbot worktree_missing skipped /path` | The env file has `GROKBOT_SKIP_WORKTREE_MISSING=1`, so this ping was [not sent](#turning-off-worktree_missing-pings-for-one-bot). Logged once per worktree. |
 | `... codex-permission local-only tool=<tool> thread=<id>` | A Codex `PermissionRequest` fired. It is [only logged](#codex-permission-requests-are-local-only); nothing was sent. |
+| `... hooks-broken <file> <path>` | The sweep found a configured bridge hook in `<file>` whose `notify.sh` target `<path>` is missing or not executable. Run `./install.sh` to repair stale paths. Logged once per `(file, path)` until repaired. |
 | `... codexbot webhook http=401` | Wrong or missing Authorization value. Run `set-webhook.sh` again. In OpenBot mode (`mode=openbot` at the end of the line): wrong signing secret, or the Mac's clock is more than 5 minutes off. |
 | `... codexbot webhook http=202 result=0 mode=openbot` | OpenBot accepted the callback (`http=200` there: it had that delivery id already). |
 | `... codexbot webhook openbot-retry-503` | OpenBot said 503 (host offline or busy); the hook tried once more after a second. The next `webhook http=` line is the retry's result. |
@@ -439,6 +442,14 @@ tail -n 2 ~/.grokbot-hooks/notify.log
 ```
 
 This sends a real callback, so the bot will wake up.
+
+To verify installed bridge hooks on demand without touching logs or state, run:
+
+```bash
+~/.grokbot-hooks/notify.sh --doctor
+```
+
+It inspects Codex, Claude Code, and Antigravity hook files, prints `hooks-broken <file> <path>` for any missing or non-executable `notify.sh` target, and exits `1` if any broken entry is found (`0` when all configured bridge hooks are valid).
 
 To see which worktrees the hook knows about:
 

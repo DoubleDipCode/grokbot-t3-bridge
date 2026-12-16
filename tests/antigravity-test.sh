@@ -6,11 +6,22 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-unset T3CODE_THREAD_ID T3CODE_CLI_PATH GROKBOT_STALL_MINUTES GROKBOT_REGISTRY CLAUDE_CONFIG_DIR GROKBOT_RUN_FAILURES
+unset T3CODE_THREAD_ID T3CODE_CLI_PATH GROKBOT_STALL_MINUTES GROKBOT_REGISTRY GROKBOT_REGISTRY_DB CLAUDE_CONFIG_DIR GROKBOT_RUN_FAILURES \
+  GROKBOT_CLAUDE_DIRS GROKBOT_EXTRA_CLAUDE_DIRS GROKBOT_ANTIGRAVITY_DIRS GROKBOT_EXTRA_ANTIGRAVITY_DIRS \
+  GROKBOT_T3_DB GROKBOT_ATOLL_URL GROKBOT_ATOLL_ORG GROKBOT_ATOLL_LIVE_BOTS GROKBOT_ATOLL_SHADOW_BOTS \
+  GROKBOT_ATOLL_KEY_FILE GROKBOT_APPROVAL_MINUTES GROKBOT_STALE_SECONDS GROKBOT_ROUTE_PARENT GROKBOT_ROUTE_PROJECT
 export HOME="$TMP/home" T3CODE_HOME="$TMP/t3"
 export GROKBOT_T3_CLI=/nonexistent GROKBOT_T3_DB_LOOKUP=0   # never reach the real T3
 export GROKBOT_HOOKS_DIR="$TMP/hooks" GROKBOT_STATE_DIR="$TMP/state"
+export GROKBOT_REGISTRY_DB="$GROKBOT_HOOKS_DIR/threads.sqlite"
 export CALLS="$TMP/calls" PGREP_ARGS="$TMP/pgrep-args" CURL_FAIL="$TMP/curl-fail"
+TMP_REAL="$(cd -P -- "$TMP" && pwd -P)"
+for _p in "$HOME" "$T3CODE_HOME" "$GROKBOT_HOOKS_DIR" "$GROKBOT_STATE_DIR" "$GROKBOT_REGISTRY_DB"; do
+  case "$_p" in
+    "$TMP"|"$TMP"/*|"$TMP_REAL"|"$TMP_REAL"/*) ;;
+    *) echo "FAIL: test path escaped TMP: $_p" >&2; exit 1 ;;
+  esac
+done
 mkdir -p "$TMP/bin" "$HOME" "$GROKBOT_HOOKS_DIR"
 cp "$REPO/hooks/registry-lib.sh" "$GROKBOT_HOOKS_DIR/"
 printf 'GROKBOT_WEBHOOK_URL=http://test.invalid\n' > "$GROKBOT_HOOKS_DIR/one.env"
@@ -205,4 +216,109 @@ grep -q 'agy' "$PGREP_ARGS" || fail "pgrep pattern lacks agy: $(cat "$PGREP_ARGS
 [ "$(last .status)" = 'stalled 50m turn_died done PR #8' ] || fail "turn_died after an Antigravity start: $(tail -n1 "$CALLS")"
 [ "$(cut -d" " -f1 "$GROKBOT_STATE_DIR/$KEY.dead_sent")" = "$(cat "$GROKBOT_STATE_DIR/$KEY.turn_started")" ] || fail 'dead_sent not written after a delivered turn_died'
 
-echo "PASS: Antigravity hooks (Stop payload, termination note, {} on every exit, PreInvocation first call only, turn_started/turn_ended, agy in the harness check)"
+# --- 6. Broken-hook detection: hooks-broken log line on --sweep and --doctor mode. ---
+rm -rf "$GROKBOT_STATE_DIR/hooks-broken"
+mkdir -p "$T3CODE_HOME/userdata/providers/antigravity/p1/config" "$HOME/.claude" "$HOME/.codex" "$TMP/nonexec/.grokbot-hooks" "$TMP/ok/.grokbot-hooks"
+printf '#!/bin/bash\nexit 0\n' > "$TMP/nonexec/.grokbot-hooks/notify.sh"
+chmod 600 "$TMP/nonexec/.grokbot-hooks/notify.sh"
+printf '#!/bin/bash\nexit 0\n' > "$TMP/ok/.grokbot-hooks/notify.sh"
+chmod 700 "$TMP/ok/.grokbot-hooks/notify.sh"
+
+AGY_BROKEN="$T3CODE_HOME/userdata/providers/antigravity/p1/config/hooks.json"
+CLAUDE_BROKEN="$HOME/.claude/settings.json"
+CODEX_BROKEN="$HOME/.codex/hooks.json"
+
+jq -nc --arg ne "$TMP/nonexec/.grokbot-hooks/notify.sh antigravity" '{
+  "grokbot-t3-bridge": {
+    "PreInvocation": [{"type":"command","command":"/tmp/missing-agy/.grokbot-hooks/notify.sh antigravity-start"}],
+    "Stop": [{"type":"command","command":$ne},{"type":"command","command":"echo hi"}]
+  }
+}' > "$AGY_BROKEN"
+echo '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/tmp/missing-claude/.grokbot-hooks/notify.sh claude"},{"type":"command","command":"echo claude-foreign"}]}]}}' > "$CLAUDE_BROKEN"
+echo '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"~/missing-tilde/.grokbot-hooks/notify.sh codex"},{"type":"command","command":"echo codex-foreign"}]}]}}' > "$CODEX_BROKEN"
+
+log_sum_before="$(shasum < "$LOGF")"
+set +e
+DOC_OUT="$(bash "$REPO/hooks/notify.sh" --doctor 2>&1)"
+DOC_RC=$?
+set -e
+[ "$DOC_RC" = 1 ] || fail "--doctor expected exit 1 when broken hooks exist, got $DOC_RC"
+[ "$(shasum < "$LOGF")" = "$log_sum_before" ] || fail '--doctor wrote to notify.log'
+[ ! -e "$GROKBOT_STATE_DIR/hooks-broken" ] || fail '--doctor touched hooks-broken state dir'
+for expected in \
+  "hooks-broken $AGY_BROKEN /tmp/missing-agy/.grokbot-hooks/notify.sh" \
+  "hooks-broken $AGY_BROKEN $TMP/nonexec/.grokbot-hooks/notify.sh" \
+  "hooks-broken $CLAUDE_BROKEN /tmp/missing-claude/.grokbot-hooks/notify.sh" \
+  "hooks-broken $CODEX_BROKEN ~/missing-tilde/.grokbot-hooks/notify.sh"; do
+  printf '%s\n' "$DOC_OUT" | grep -qxF "$expected" || fail "--doctor missing line: $expected (got: $DOC_OUT)"
+done
+case "$DOC_OUT" in *'echo hi'*|*'claude-foreign'*|*'codex-foreign'*) fail "--doctor flagged foreign command: $DOC_OUT" ;; esac
+
+# --doctor also works when GROKBOT_HOOKS_DIR does not exist yet (never creates $DIR or $STATE).
+set +e
+DOC_NO_DIR="$(GROKBOT_HOOKS_DIR="$TMP/no-such-hooks" GROKBOT_STATE_DIR="$TMP/no-such-state" bash "$REPO/hooks/notify.sh" --doctor 2>&1)"
+DOC_NO_DIR_RC=$?
+set -e
+[ "$DOC_NO_DIR_RC" = 1 ] || fail "--doctor without hooks dir expected exit 1, got $DOC_NO_DIR_RC"
+[ ! -e "$TMP/no-such-hooks" ] && [ ! -e "$TMP/no-such-state" ] || fail '--doctor created missing hooks or state dir'
+printf '%s\n' "$DOC_NO_DIR" | grep -qxF "hooks-broken $CLAUDE_BROKEN /tmp/missing-claude/.grokbot-hooks/notify.sh" || fail "--doctor without hooks dir missed broken hook"
+
+# --sweep logs each broken hook once (not duplicated on second sweep).
+bash "$REPO/hooks/notify.sh" --sweep
+bash "$REPO/hooks/notify.sh" --sweep
+for expected in \
+  "hooks-broken $AGY_BROKEN /tmp/missing-agy/.grokbot-hooks/notify.sh" \
+  "hooks-broken $AGY_BROKEN $TMP/nonexec/.grokbot-hooks/notify.sh" \
+  "hooks-broken $CLAUDE_BROKEN /tmp/missing-claude/.grokbot-hooks/notify.sh" \
+  "hooks-broken $CODEX_BROKEN ~/missing-tilde/.grokbot-hooks/notify.sh"; do
+  [ "$(grep -cF "$expected" "$LOGF")" = 1 ] || fail "--sweep did not log once ($expected)"
+done
+! grep -E 'hooks-broken .*(echo hi|claude-foreign|codex-foreign)' "$LOGF" || fail '--sweep logged foreign command as broken'
+
+# Repair all hooks: --doctor exits 0 cleanly, --sweep clears state, breaking again logs again.
+chmod 700 "$TMP/nonexec/.grokbot-hooks/notify.sh"
+mkdir -p "$HOME/missing-tilde/.grokbot-hooks"
+cp "$TMP/ok/.grokbot-hooks/notify.sh" "$HOME/missing-tilde/.grokbot-hooks/notify.sh"
+chmod 700 "$HOME/missing-tilde/.grokbot-hooks/notify.sh"
+jq -nc --arg ok "$TMP/ok/.grokbot-hooks/notify.sh antigravity-start" --arg ne "$TMP/nonexec/.grokbot-hooks/notify.sh antigravity" '{
+  "grokbot-t3-bridge": {"PreInvocation":[{"type":"command","command":$ok}],"Stop":[{"type":"command","command":$ne}]}
+}' > "$AGY_BROKEN"
+jq -nc --arg ok "$TMP/ok/.grokbot-hooks/notify.sh claude" '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":$ok}]}]}}' > "$CLAUDE_BROKEN"
+
+DOC_OK="$(bash "$REPO/hooks/notify.sh" --doctor 2>&1)"
+[ -z "$DOC_OK" ] || fail "--doctor printed output when healthy: $DOC_OK"
+bash "$REPO/hooks/notify.sh" --sweep
+[ -z "$(ls -A "$GROKBOT_STATE_DIR/hooks-broken" 2>/dev/null)" ] || fail '--sweep did not clear hooks-broken state after repair'
+
+chmod 600 "$TMP/nonexec/.grokbot-hooks/notify.sh"
+set +e
+bash "$REPO/hooks/notify.sh" --doctor >/dev/null 2>&1
+DOC_REBREAK_RC=$?
+set -e
+[ "$DOC_REBREAK_RC" = 1 ] || fail '--doctor did not report re-broken hook'
+bash "$REPO/hooks/notify.sh" --sweep
+[ "$(grep -cF "hooks-broken $AGY_BROKEN $TMP/nonexec/.grokbot-hooks/notify.sh" "$LOGF")" = 2 ] || fail '--sweep did not re-log after repair and re-break'
+
+# Foreign commands containing grokbot-hooks/notify.sh as an argument are ignored, while quoted paths with spaces are extracted cleanly.
+jq -nc '{
+  "grokbot-t3-bridge": {
+    "PreInvocation": [{"type":"command","command":"echo /missing/.grokbot-hooks/notify.sh"}],
+    "Stop": [{"type":"command","command":"\"/tmp/missing dir/.grokbot-hooks/notify.sh\" antigravity"}]
+  }
+}' > "$AGY_BROKEN"
+jq -nc '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/bin/echo /missing/.grokbot-hooks/notify.sh"}]}]}}' > "$CLAUDE_BROKEN"
+jq -nc '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo /missing/.grokbot-hooks/notify.sh"}]}]}}' > "$CODEX_BROKEN"
+rm -rf "$GROKBOT_STATE_DIR/hooks-broken"
+log_lines_before="$(wc -l < "$LOGF" | tr -d ' ')"
+set +e
+DOC_QUOTED="$(bash "$REPO/hooks/notify.sh" --doctor 2>&1)"
+DOC_QUOTED_RC=$?
+set -e
+[ "$DOC_QUOTED_RC" = 1 ] || fail "--doctor quoted missing hook expected exit 1, got $DOC_QUOTED_RC"
+[ "$DOC_QUOTED" = "hooks-broken $AGY_BROKEN /tmp/missing dir/.grokbot-hooks/notify.sh" ] || fail "--doctor quoted/foreign mismatch: $DOC_QUOTED"
+bash "$REPO/hooks/notify.sh" --sweep
+SWEEP_NEW_LINES="$(tail -n +"$((log_lines_before + 1))" "$LOGF")"
+printf '%s\n' "$SWEEP_NEW_LINES" | grep -qF "hooks-broken $AGY_BROKEN /tmp/missing dir/.grokbot-hooks/notify.sh" || fail "--sweep missed quoted broken hook: $SWEEP_NEW_LINES"
+! printf '%s\n' "$SWEEP_NEW_LINES" | grep -E 'hooks-broken .*(echo |/bin/echo )' || fail "--sweep flagged foreign echo command as broken: $SWEEP_NEW_LINES"
+
+echo "PASS: Antigravity hooks (Stop payload, termination note, {} on every exit, PreInvocation first call only, turn_started/turn_ended, agy in the harness check, hooks-broken sweep and --doctor)"

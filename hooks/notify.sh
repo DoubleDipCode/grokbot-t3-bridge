@@ -24,7 +24,7 @@ case "$HARNESS" in
       [ "$_agy_n" = 0 ] || exit 0
     fi ;;
 esac
-[ -d "$DIR" ] || exit 0  # not installed
+[ "$HARNESS" = --doctor ] || [ -d "$DIR" ] || exit 0  # not installed
 # Codex PermissionRequest (codex-permission): write one local log line and stop. In T3 this hook also
 # fires for requests that T3 or Codex then approves itself (Auto mode, MCP tools such as
 # mcp__t3_code_direct__delegate_task), so an instant ping was mostly noise. Nothing is sent: no webhook,
@@ -68,6 +68,89 @@ REG_ENV_THREAD="${T3CODE_THREAD_ID:-}"
 
 # Prefer jq from PATH, fall back to /usr/bin/jq. Hooks often run with a minimal PATH.
 JQ="$(command -v jq 2>/dev/null || echo /usr/bin/jq)"
+
+check_broken_hook_file() {
+  local file="$1" selector="$2" path check_path
+  local tail='| select(contains("grokbot-hooks/notify.sh")) | capture("^\\s*(?:\"(?<p1>[^\"]*grokbot-hooks/notify\\.sh)\"|\u0027(?<p2>[^\u0027]*grokbot-hooks/notify\\.sh)\u0027|(?<p3>\\S*grokbot-hooks/notify\\.sh))(?:\\s|$)")? | (.p1 // .p2 // .p3)] | unique[]'
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case "$path" in '~/'*) check_path="$HOME/${path#\~/}" ;; *) check_path="$path" ;; esac
+    if [ ! -f "$check_path" ] || [ ! -x "$check_path" ]; then
+      printf '%s\t%s\n' "$file" "$path"
+    fi
+  done < <("$JQ" -r "[$selector $tail" "$file" 2>/dev/null || true)
+}
+
+check_broken_hooks() {
+  local dir file base seen real
+  local -a cc_files=() agy_files=()
+
+  [ ! -f "$HOME/.codex/hooks.json" ] || cc_files+=("$HOME/.codex/hooks.json")
+
+  if type grokbot_resolve_claude_dirs >/dev/null 2>&1; then
+    grokbot_resolve_claude_dirs
+  else
+    CLAUDE_DIRS=()
+    seen=$'\n'
+    for dir in "$HOME/.claude" "${CLAUDE_CONFIG_DIR:-}"; do
+      dir="${dir%/}"
+      [ -n "$dir" ] && [ -d "$dir" ] || continue
+      real="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || continue
+      case "$seen" in *$'\n'"$real"$'\n'*) continue ;; esac
+      seen="$seen$real"$'\n'
+      CLAUDE_DIRS+=("$dir")
+    done
+    for dir in "$HOME"/.claude-*; do
+      [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/settings.json" ] || continue
+      base="${dir##*/}"
+      case "$base" in *.bak*|*.backup*|*.old|*.orig|*~) continue ;; esac
+      real="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || continue
+      case "$seen" in *$'\n'"$real"$'\n'*) continue ;; esac
+      seen="$seen$real"$'\n'
+      CLAUDE_DIRS+=("$dir")
+    done
+  fi
+  for dir in ${CLAUDE_DIRS[@]+"${CLAUDE_DIRS[@]}"}; do
+    [ -f "$dir/settings.json" ] && cc_files+=("$dir/settings.json")
+  done
+
+  if type grokbot_resolve_antigravity_dirs >/dev/null 2>&1; then
+    grokbot_resolve_antigravity_dirs
+  else
+    ANTIGRAVITY_DIRS=()
+    seen=$'\n'
+    for dir in "$HOME/.gemini" "${T3CODE_HOME:-$HOME/.t3}"/userdata/providers/antigravity/*/; do
+      dir="${dir%/}"
+      [ -n "$dir" ] && [ -d "$dir" ] || continue
+      real="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || continue
+      case "$seen" in *$'\n'"$real"$'\n'*) continue ;; esac
+      seen="$seen$real"$'\n'
+      ANTIGRAVITY_DIRS+=("$dir")
+    done
+  fi
+  for dir in ${ANTIGRAVITY_DIRS[@]+"${ANTIGRAVITY_DIRS[@]}"}; do
+    [ -f "$dir/config/hooks.json" ] && agy_files+=("$dir/config/hooks.json")
+  done
+
+  for file in ${cc_files[@]+"${cc_files[@]}"}; do
+    check_broken_hook_file "$file" '.hooks // {} | objects | to_entries[] | .value[]? | objects | .hooks[]? | objects | .command? | strings'
+  done
+  for file in ${agy_files[@]+"${agy_files[@]}"}; do
+    check_broken_hook_file "$file" '.[]? | objects | .[]? | arrays | .[] | objects | .command? | strings'
+  done
+}
+
+if [ "$HARNESS" = --doctor ]; then
+  _broken="$(check_broken_hooks)"
+  if [ -n "$_broken" ]; then
+    while IFS=$'\t' read -r _file _path; do
+      [ -n "$_file" ] && [ -n "$_path" ] || continue
+      printf 'hooks-broken %s %s\n' "$_file" "$_path"
+    done <<< "$_broken"
+    exit 1
+  fi
+  exit 0
+fi
 
 # Marker and status files, first match wins:
 #   marker: .t3-callback (bot name), .atoll ({"agent":"name","issue":"AP-1"})
@@ -1013,6 +1096,35 @@ sweep_agy_hooks() {
   done
 }
 
+# sweep_broken_hooks: log once per (hook file, broken script path) when a configured bridge
+# hook points at a missing or non-executable notify.sh. Clear the marker once repaired.
+sweep_broken_hooks() {
+  local broken file path key active=$'\n' f b
+  broken="$(check_broken_hooks)"
+  if [ -n "$broken" ]; then
+    mkdir -p "$STATE/hooks-broken" 2>/dev/null || return 0
+    while IFS=$'\t' read -r file path; do
+      [ -n "$file" ] && [ -n "$path" ] || continue
+      key="$(state_key "$file|$path")"
+      active="$active$key"$'\n'
+      if [ ! -f "$STATE/hooks-broken/$key" ]; then
+        : > "$STATE/hooks-broken/$key"
+        echo "$(date '+%Y-%m-%dT%H:%M:%S%z') hooks-broken $file $path" >> "$LOG"
+      fi
+    done <<< "$broken"
+  fi
+  if [ -d "$STATE/hooks-broken" ]; then
+    for f in "$STATE/hooks-broken"/*; do
+      [ -f "$f" ] || continue
+      b="${f##*/}"
+      case "$active" in
+        *$'\n'"$b"$'\n'*) ;;
+        *) rm -f "$f" ;;
+      esac
+    done
+  fi
+}
+
 worker() {
   local mode="$HARNESS"   # process() overwrites HARNESS, so remember whether this is the launchd sweep
   case "$mode" in
@@ -1031,6 +1143,7 @@ worker() {
   [ ! -f "$MAP" ] || sweep
   sweep_approvals
   sweep_agy_hooks
+  sweep_broken_hooks
   atoll_replay
   # Registry upkeep (look up missing thread ids, re-check old rows, prune). Small batches per hook,
   # bigger ones for the launchd sweep. Skipped when nothing was ever recorded.
