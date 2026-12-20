@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Handle a fresh Atoll ask delivery, or tell the runner to use its old path."""
+"""Handle a settled or fresh Atoll ask delivery, or use the runner's old path."""
 import json
 import os
 from pathlib import Path
@@ -45,35 +45,33 @@ def run(c, data, dry_run, state):
 
     if not c.has(data, "ask"):
         return fallback("no ask block")
-    ask = c.get(data, "ask")
-    require(isinstance(ask, dict), "ask must be an object")
     routing = c.get(data, "routing", {})
     require(isinstance(routing, dict), "routing must be an object")
     if c.get(routing, "harness") != c.value("harnesses", "t3"):
         return fallback("routing harness is not t3")
-    if c.get(ask, "resume_mode") != c.value("resume_modes", "fresh"):
-        return fallback("resume mode is not fresh")
+    ask = c.get(data, "ask")
+    require(isinstance(ask, dict), "ask must be an object")
+    for field, section in (("resolution", "resolutions"), ("resume_mode", "resume_modes")):
+        if c.has(ask, field):
+            value = c.get(ask, field)
+            require(isinstance(value, str) and value in c.mapping[section].values(),
+                    "invalid " + field)
     handoff = c.get(ask, "handoff")
-    if handoff is None or handoff == "" or (isinstance(handoff, str) and not handoff.strip()):
-        return fallback("no handoff")
-    require(isinstance(handoff, str), "handoff must be a string")
-    require(len(handoff) <= 4000, "handoff exceeds 4000 characters")
+    if c.has(ask, "handoff"):
+        require(isinstance(handoff, str), "handoff must be a string")
+        require(len(handoff) <= 4000, "handoff exceeds 4000 characters")
     thread = c.get(routing, "thread_id")
     require(matches(r"[A-Za-z0-9][A-Za-z0-9:._-]*", thread), "invalid routing thread_id")
     state["thread_id"] = thread
     answers = c.get(ask, "answers", {})
     c.answers(answers)
-    action = c.get(ask, "action", {})
-    require(isinstance(action, dict), "action must be an object")
-    if action:
-        require(c.get(action, "status") in c.mapping["statuses"].values(), "invalid action status")
-        for field in ("type", "detail", "reported_at"):
-            if c.has(action, field):
-                if field == "type" and c.get(action, field) is None:
-                    continue  # The action hook could not determine a malformed action's type.
-                require(isinstance(c.get(action, field), str), "invalid action " + field)
-    if c.get(action, "status") == c.value("statuses", "succeeded"):
-        return {"handled": True, "detail": "action succeeded; no model needed", "settle_old_thread": thread}, 0
+    resolution = c.get(ask, "resolution", c.value("resolutions", "continue"))
+    if resolution == c.value("resolutions", "settle"):
+        return {"handled": True, "decision": resolution, "settle_thread": thread}, 0
+    if c.get(ask, "resume_mode") != c.value("resume_modes", "fresh"):
+        return fallback("resume mode is not fresh")
+    if handoff is None or not handoff.strip():
+        return fallback("no handoff")
     metadata = {}
     for field in ("id", "url", "issue"):
         if c.has(ask, field):
@@ -88,7 +86,6 @@ def run(c, data, dry_run, state):
         fenced("Ask references", json.dumps(metadata, separators=(",", ":"))),
         fenced("Handoff", handoff),
         fenced("Answers", json.dumps(answers, separators=(",", ":"))),
-        fenced("Action status and detail", json.dumps(action, separators=(",", ":"))),
         "Write .t3-status before your turn ends."
     ])
     binary = os.environ.get("ATOLL_ASK_T3") or os.environ.get("ATOLL_T3_PATH")

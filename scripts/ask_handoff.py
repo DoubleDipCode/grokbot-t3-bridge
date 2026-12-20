@@ -1,4 +1,4 @@
-"""Shared strict input parsing for the optional local Atoll ask hooks."""
+"""Strict input parsing for the optional local Atoll ask resume hook."""
 import argparse
 import json
 import os
@@ -7,8 +7,6 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO_PATTERN = r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+"
-SCRIPT_PATTERN = r"[a-z0-9][a-z0-9-]{0,63}"
 
 
 def object_pairs(pairs):
@@ -70,8 +68,7 @@ class Contract:
         require(isinstance(self.mapping, dict), "field mapping must be an object")
         schema = load_json(default)
         require(set(self.mapping) == set(schema), "invalid field mapping sections")
-        for section in ("fields", "statuses", "resume_modes", "action_types",
-                        "merge_methods", "harnesses"):
+        for section in schema:
             values = self.mapping.get(section)
             require(isinstance(values, dict) and bool(values), "invalid field mapping section")
             require(set(values) == set(schema[section]), "invalid field mapping keys")
@@ -118,26 +115,6 @@ def output(contract, **values):
         print(json.dumps(values, separators=(",", ":"), ensure_ascii=True))
     else:
         contract.output(**values)
-
-
-def allowlist():
-    """The local policy schema is fixed, separate from the Atoll wire mapping."""
-    try:
-        data = load_json(os.environ.get("ATOLL_ASK_STANDING_OKS", ROOT / "config/standing-oks.json"))
-        require(isinstance(data, dict) and set(data) == {"merge_pr", "run_script"}, "invalid policy")
-        merge, script = data["merge_pr"], data["run_script"]
-        require(isinstance(merge, dict) and set(merge) == {"repos"}, "invalid merge policy")
-        require(isinstance(script, dict) and set(script) == {"scripts"}, "invalid script policy")
-        repos, scripts = merge["repos"], script["scripts"]
-        require(isinstance(repos, list) and all(matches(REPO_PATTERN, r) for r in repos), "invalid repos")
-        require(len(set(repos)) == len(repos), "duplicate repo")
-        require(isinstance(scripts, dict), "invalid scripts")
-        require(all(matches(SCRIPT_PATTERN, n) and isinstance(p, str)
-                    and Path(p).is_absolute() and "\x00" not in p
-                    for n, p in scripts.items()), "invalid script entry")
-        return repos, scripts
-    except (OSError, ValueError, TypeError):
-        return [], {}
 
 
 def fenced(label, value):
