@@ -1,0 +1,28 @@
+{
+  "fields": {
+    "ask": "ask",
+    "handoff": "handoff",
+    "message": "message",
+    "question_id": "question_id",
+    "option": "option",
+    "answers": "answers",
+    "detail": "detail",
+    "resume_mode": "resume_mode",
+    "resolution": "resolution",
+    "action_link": "action_link",
+    "url": "url",
+    "label": "label",
+    "routing": "routing",
+    "harness": "harness",
+    "thread_id": "thread_id",
+    "id": "id",
+    "issue": "issue",
+    "handled": "handled",
+    "decision": "decision",
+    "settle_thread": "settle_thread",
+    "settle_old_thread": "settle_old_thread"
+  },
+  "resume_modes": {"fresh": "fresh", "same_thread": "same_thread"},
+  "resolutions": {"continue": "continue", "settle": "settle"},
+  "harnesses": {"t3": "t3"}
+}
