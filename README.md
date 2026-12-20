@@ -319,6 +319,7 @@ only the state directory. Put the tunables in `~/.grokbot-hooks/config` (below) 
 launchd sees them too; `GROKBOT_HOOKS_DIR` has to be an environment variable.
 
 Run `python3 tests/notify-http-test.py` for local HTTP payload tests for all three paths.
+Run `python3 tests/ask-handoff-test.py` for the optional [Atoll ask handoff hooks](docs/ask-handoff.md), with fake `gh` and `t3` executables.
 Run `bash tests/sync-global-rules-test.sh` for the global rules sync and its installer against a temporary HOME.
 Run `bash tests/install-test.sh` for the installer and uninstaller against a temporary HOME.
 Run `bash tests/stall-test.sh` for stall watchdog cases.

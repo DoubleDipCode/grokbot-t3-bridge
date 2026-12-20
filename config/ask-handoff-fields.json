@@ -1,0 +1,38 @@
+{
+  "fields": {
+    "ask": "ask",
+    "handoff": "handoff",
+    "on_approve": "on_approve",
+    "when": "when",
+    "question_id": "question_id",
+    "option": "option",
+    "answers": "answers",
+    "action": "action",
+    "type": "type",
+    "status": "status",
+    "detail": "detail",
+    "reported_at": "reported_at",
+    "resume_mode": "resume_mode",
+    "routing": "routing",
+    "harness": "harness",
+    "thread_id": "thread_id",
+    "repo": "repo",
+    "number": "number",
+    "merge_method": "merge_method",
+    "head_sha": "head_sha",
+    "name": "name",
+    "id": "id",
+    "url": "url",
+    "issue": "issue",
+    "handled": "handled",
+    "settle_old_thread": "settle_old_thread"
+  },
+  "statuses": {
+    "pending": "pending", "running": "running", "succeeded": "succeeded",
+    "failed": "failed", "skipped": "skipped", "not_allowed": "not_allowed"
+  },
+  "resume_modes": {"fresh": "fresh", "same_thread": "same_thread"},
+  "action_types": {"merge_pr": "merge_pr", "run_script": "run_script"},
+  "merge_methods": {"squash": "squash"},
+  "harnesses": {"t3": "t3"}
+}
