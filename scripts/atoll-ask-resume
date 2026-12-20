@@ -6,8 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from ask_handoff import (Contract, ROOT, arguments, fenced, load_json, matches,
-                         parse_json, payload, require, string)
+from ask_handoff import (Contract, arguments, fenced, load_json, matches,
+                         output, parse_json, payload, require, string)
 
 
 def planning_args():
@@ -35,7 +35,11 @@ def planning_args():
     return result
 
 
-def run(c, data, dry_run):
+def uncertain(state, detail):
+    return {"handled": "uncertain", "detail": detail, "thread_id": state["thread_id"]}, 3
+
+
+def run(c, data, dry_run, state):
     def fallback(detail):
         return {"handled": False, "detail": detail}, 10
 
@@ -56,6 +60,7 @@ def run(c, data, dry_run):
     require(len(handoff) <= 4000, "handoff exceeds 4000 characters")
     thread = c.get(routing, "thread_id")
     require(matches(r"[A-Za-z0-9][A-Za-z0-9:._-]*", thread), "invalid routing thread_id")
+    state["thread_id"] = thread
     answers = c.get(ask, "answers", {})
     c.answers(answers)
     action = c.get(ask, "action", {})
@@ -95,37 +100,47 @@ def run(c, data, dry_run):
     if shown.returncode:
         return fallback("could not find old thread project")
     try:
-        state = parse_json(shown.stdout)
-        project = state["thread"]["projectId"]
+        shown_state = parse_json(shown.stdout)
+        project = shown_state["thread"]["projectId"]
         require(matches(r"[A-Za-z0-9][A-Za-z0-9:._-]*", project), "invalid project id")
     except (ValueError, KeyError, TypeError):
         return fallback("could not find old thread project")
     title = "Resume " + (c.get(ask, "id") or c.get(ask, "issue") or "Atoll ask")
     # Keep untrusted metadata to one line in the title.
     title = " ".join(title.split())[:160]
-    command = [binary, "thread", "start", *planning_args(), "--title", title, project, "-"]
+    try:
+        model_args = planning_args()
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+        return fallback("planning model routing is unusable")
+    command = [binary, "thread", "start", *model_args, "--title", title, project, "-"]
     if dry_run:
         return {"handled": True, "detail": "dry-run: would run " + json.dumps(command),
                 "settle_old_thread": thread}, 0
+    state["start_invoked"] = True
     started = subprocess.run(command, input=brief, capture_output=True, text=True, timeout=60)
     if started.returncode:
-        return fallback("fresh thread start failed")
+        return uncertain(state, "fresh thread start exited nonzero; reconcile before retrying")
     return {"handled": True, "detail": "fresh thread launched", "settle_old_thread": thread}, 0
 
 
 def main():
     c = None
+    state = {"start_invoked": False}
     try:
         c = Contract()
         args = arguments()
-        output, code = run(c, payload(args), args.dry_run)
+        result, code = run(c, payload(args), args.dry_run, state)
     except (ValueError, TypeError, KeyError, UnicodeError) as error:
-        output, code = {"handled": False, "detail": str(error)}, 2
-    except (OSError, subprocess.TimeoutExpired):
-        output, code = {"handled": False, "detail": "cannot read input or run t3"}, 10
-    if c is None:
-        c = Contract(ROOT / "config/ask-handoff-fields.json")
-    c.output(**output)
+        result, code = {"handled": False, "detail": str(error)}, 2
+    except subprocess.TimeoutExpired:
+        result, code = {"handled": False, "detail": "t3 command timed out"}, 2
+    except OSError:
+        result, code = {"handled": False, "detail": "cannot read input or run t3"}, 2
+    except Exception as error:
+        result, code = {"handled": False, "detail": "unexpected error: " + type(error).__name__}, 2
+    if state["start_invoked"] and code != 0:
+        result, code = uncertain(state, result["detail"])
+    output(c, **result)
     return code
 
 

@@ -5,8 +5,26 @@ import os
 import subprocess
 import sys
 
-from ask_handoff import (Contract, REPO_PATTERN, ROOT, SCRIPT_PATTERN, allowlist,
-                         arguments, matches, parse_json, payload, require, string)
+from ask_handoff import (Contract, REPO_PATTERN, SCRIPT_PATTERN, allowlist,
+                         arguments, matches, output, parse_json, payload, require, string)
+
+
+class CommandFailure(Exception):
+    def __init__(self, action_type, detail):
+        self.action_type = action_type
+        self.detail = detail
+
+
+def command_run(action_type, command, **kwargs):
+    try:
+        return subprocess.run(command, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise CommandFailure(action_type,
+                             "outcome unknown (timeout); reconcile before retrying") from None
+    except OSError as error:
+        # strerror omits the executable path, which can contain private data.
+        reason = error.strerror or type(error).__name__
+        raise CommandFailure(action_type, ("local setup error: " + reason)[:300]) from None
 
 
 def run(c, data, dry_run):
@@ -29,6 +47,8 @@ def run(c, data, dry_run):
     question, option = c.get(when, "question_id"), c.get(when, "option")
     require(string(question) and string(option), "when requires question_id and option strings")
     require(c.has(data, "answers"), "action requires answers")
+    if question in answers:
+        require(isinstance(answers[question], str), "when answer must be a string")
     if action_type == merge:
         repo, number = c.get(action, "repo"), c.get(action, "number")
         sha = c.get(action, "head_sha")
@@ -47,9 +67,9 @@ def run(c, data, dry_run):
         return action_type, "not_allowed", "action is not on the local allowlist", 0
     if action_type == merge:
         gh = os.environ.get("ATOLL_ASK_GH", "gh")
-        view = subprocess.run([gh, "pr", "view", str(number), "--repo", repo,
-                               "--json", "state,headRefOid,isDraft"],
-                              capture_output=True, text=True, timeout=60)
+        view = command_run(action_type, [gh, "pr", "view", str(number), "--repo", repo,
+                                        "--json", "state,headRefOid,isDraft"],
+                           capture_output=True, text=True, timeout=60)
         if view.returncode:
             return action_type, "failed", "gh pr view failed: " + view.stderr[:300], 0
         try:
@@ -68,7 +88,7 @@ def run(c, data, dry_run):
         command = [scripts[name]]
     if dry_run:
         return action_type, "skipped", "dry-run: would run " + json.dumps(command), 0
-    result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    result = command_run(action_type, command, capture_output=True, text=True, timeout=600)
     if result.returncode:
         detail = ("gh pr merge failed: " + result.stderr[:300] if action_type == merge
                   else f"script exited with code {result.returncode}")
@@ -84,13 +104,13 @@ def main():
         action_type, status, detail, code = run(c, payload(args), args.dry_run)
     except (ValueError, TypeError, KeyError, UnicodeError) as error:
         action_type, status, detail, code = None, "failed", str(error), 2
-    except subprocess.TimeoutExpired:
-        action_type, status, detail, code = None, "failed", "action command timed out", 0
+    except CommandFailure as error:
+        action_type, status, detail, code = error.action_type, "failed", error.detail, 0
     except OSError:
-        action_type, status, detail, code = None, "failed", "cannot read input or execute command", 2
-    if c is None:
-        c = Contract(ROOT / "config/ask-handoff-fields.json")
-    c.output(type=action_type, status=c.value("statuses", status), detail=detail)
+        action_type, status, detail, code = None, "failed", "cannot read input or configuration", 2
+    except Exception as error:
+        action_type, status, detail, code = None, "failed", "unexpected error: " + type(error).__name__, 2
+    output(c, type=action_type, status=c.value("statuses", status) if c else status, detail=detail)
     return code
 
 

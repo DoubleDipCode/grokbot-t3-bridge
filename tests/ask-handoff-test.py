@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Local ask hooks, with fake executables; no network or real T3 launches."""
 import json
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
@@ -82,6 +87,33 @@ class Hooks(unittest.TestCase):
 
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def invoke_fault(self, hook, data, phase=None, error=None, home_error=False):
+        """Inject failures without waiting for the hooks' production timeouts."""
+        path = ROOT / "scripts" / ("atoll-ask-" + hook)
+        loader = importlib.machinery.SourceFileLoader("hook_under_test", str(path))
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        with patch("sys.path", [str(ROOT / "scripts"), *os.sys.path]):
+            loader.exec_module(module)
+        real_run = subprocess.run
+        attempts = []
+        def run(command, **kwargs):
+            attempts.append(command)
+            if command[1:3] == phase:
+                raise error
+            return real_run(command, **kwargs)
+        stdout = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, self.env, clear=True))
+            stack.enter_context(patch("sys.argv", [str(path)]))
+            stack.enter_context(patch("sys.stdin", io.StringIO(json.dumps(data))))
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            stack.enter_context(patch.object(module.subprocess, "run", side_effect=run))
+            if home_error:
+                stack.enter_context(patch.object(module.Path, "home", side_effect=RuntimeError("no home")))
+            code = module.main()
+        self.assertEqual(len(stdout.getvalue().splitlines()), 1)
+        return code, json.loads(stdout.getvalue()), attempts
 
     def reset_calls(self):
         self.log.unlink(missing_ok=True)
@@ -177,7 +209,8 @@ class Hooks(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_strict_answers(self):
-        for answers in (None, "yes", {"merge": True}, {"": "yes"}, ["yes"],
+        for answers in (None, "yes", {"merge": True}, {"merge": ["yes"]}, {"": "yes"}, ["yes"],
+                        {"question_id": "merge", "option": "yes"},
                         [{"question_id": "merge", "option": "yes", "extra": 1}],
                         [{"question_id": "merge", "option": "yes"}] * 2):
             with self.subTest(answers=answers):
@@ -185,6 +218,75 @@ class Hooks(unittest.TestCase):
                 data["answers"] = answers
                 self.assertEqual(self.invoke("action", data)[0], 2)
                 self.assertEqual(self.calls(), [])
+
+    def test_unrelated_answer_values_are_ignored_and_preserved(self):
+        values = {"multi": ["one", "two"], "optional": "", "nullable": None,
+                  "number": 3, "boolean": True, "object": {"nested": "value"}}
+        for answers in ({"merge": "yes", **values},
+                        [{"question_id": q, "option": v}
+                         for q, v in {"merge": "yes", **values}.items()]):
+            with self.subTest(answers=answers):
+                self.reset_calls()
+                data = self.action()
+                data["answers"] = answers
+                self.assertEqual(self.invoke("action", data)[1]["status"], "succeeded")
+                self.reset_calls()
+                data = self.resume()
+                data["ask"]["answers"] = answers
+                self.assertEqual(self.invoke("resume", data)[0], 0)
+                self.assertIn(json.dumps(answers, separators=(",", ":")), self.calls()[1]["stdin"])
+        for answers in (values, {"merge": "", **values}):
+            self.reset_calls()
+            data = self.action()
+            data["answers"] = answers
+            self.assertEqual(self.invoke("action", data)[1]["status"], "skipped")
+            self.assertEqual(self.calls(), [])
+
+    def test_action_timeout_preserves_type_and_warns_before_retry(self):
+        for phase in (["pr", "view"], ["pr", "merge"]):
+            code, result, _ = self.invoke_fault("action", self.action(), phase,
+                                               subprocess.TimeoutExpired("gh", 60))
+            self.assertEqual((code, result["type"], result["status"]), (0, "merge_pr", "failed"))
+            self.assertTrue(result["detail"].startswith(
+                "outcome unknown (timeout); reconcile before retrying"))
+
+    def test_action_command_launch_errors_are_runtime_failures(self):
+        for phase in (["pr", "view"], ["pr", "merge"]):
+            code, result, _ = self.invoke_fault("action", self.action(), phase,
+                                               FileNotFoundError(2, "No such file", "/private/secret"))
+            self.assertEqual((code, result["type"], result["status"]), (0, "merge_pr", "failed"))
+            self.assertEqual(result["detail"], "local setup error: No such file")
+        self.env["ATOLL_ASK_GH"] = str(self.root / "private-missing-gh")
+        code, result = self.invoke("action", self.action())
+        self.assertEqual((code, result["type"], result["status"]), (0, "merge_pr", "failed"))
+        self.assertNotIn(str(self.root), result["detail"])
+
+    def test_script_launch_error_preserves_type_and_limits_detail(self):
+        data = {"on_approve": {"type": "run_script", "name": "approved-task",
+                              "when": {"question_id": "run", "option": "yes"}},
+                "answers": {"run": "yes"}}
+        self.policy.write_text(json.dumps({"merge_pr": {"repos": []}, "run_script": {
+            "scripts": {"approved-task": str(self.root / "approved-script")}}}))
+        (self.root / "approved-script").chmod(0o644)
+        code, result = self.invoke("action", data)
+        self.assertEqual((code, result["type"], result["status"]), (0, "run_script", "failed"))
+        self.assertTrue(result["detail"].startswith("local setup error: "))
+        self.assertNotIn(str(self.root), result["detail"])
+        code, result, _ = self.invoke_fault("action", data, [], OSError(5, "x" * 500))
+        self.assertEqual(len(result["detail"]), 300)
+        code, result, _ = self.invoke_fault("action", data, [], subprocess.TimeoutExpired("script", 600))
+        self.assertEqual((code, result["type"], result["status"]), (0, "run_script", "failed"))
+        self.assertTrue(result["detail"].startswith("outcome unknown (timeout); reconcile before retrying"))
+
+    def test_deep_json_and_input_read_errors_print_one_failure_line(self):
+        for hook in ("action", "resume"):
+            code, result = self.invoke(hook, raw='{"nested":' + '[' * 10000 + '0' + ']' * 10000 + '}')
+            self.assertEqual(code, 2)
+            self.assertIn("RecursionError", result["detail"])
+            self.assertEqual(result.get("status", "failed"), "failed")
+            self.assertFalse(result.get("handled", False))
+            self.assertEqual(self.invoke(hook, {}, flags=["--file", str(self.root / "missing")])[0], 2)
+        self.assertEqual(self.calls(), [])
 
     def test_run_script(self):
         data = {"on_approve": {"type": "run_script", "name": "approved-task",
@@ -276,11 +378,34 @@ class Hooks(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(self.calls()[0]["argv"][:2], ["thread", "show"])
 
-    def test_failed_start_falls_back(self):
+    def test_failed_start_is_uncertain_and_does_not_fall_back(self):
         self.env["START_EXIT"] = "1"
         code, result = self.invoke("resume", self.resume())
-        self.assertEqual((code, result["handled"]), (10, False))
+        self.assertEqual((code, result["handled"]), (3, "uncertain"))
+        self.assertEqual(result["thread_id"], "old-thread")
+        self.assertNotIn("settle_old_thread", result)
         self.assertEqual(len(self.calls()), 2)
+
+    def test_start_exceptions_are_uncertain(self):
+        for error in (subprocess.TimeoutExpired("t3", 60), OSError("launch failed"),
+                      RuntimeError("unexpected"), ValueError("unexpected"), RecursionError()):
+            with self.subTest(error=type(error).__name__):
+                self.reset_calls()
+                code, result, attempts = self.invoke_fault("resume", self.resume(),
+                                                          ["thread", "start"], error)
+                self.assertEqual((code, result["handled"]), (3, "uncertain"))
+                self.assertEqual(result["thread_id"], "old-thread")
+                self.assertNotIn("settle_old_thread", result)
+                self.assertEqual(len(attempts), 2)
+
+    def test_resume_exceptions_before_start_allow_send_fallback(self):
+        code, result, attempts = self.invoke_fault("resume", self.resume(), home_error=True)
+        self.assertEqual((code, result["handled"]), (2, False))
+        self.assertEqual(len(attempts), 1)
+        for error in (subprocess.TimeoutExpired("t3", 60), RuntimeError("unexpected"), OSError()):
+            code, result, attempts = self.invoke_fault("resume", self.resume(), ["thread", "show"], error)
+            self.assertEqual((code, result["handled"]), (2, False))
+            self.assertEqual(len(attempts), 1)
 
     def test_failed_action_with_unknown_type_resumes(self):
         data = self.resume()
@@ -303,10 +428,13 @@ class Hooks(unittest.TestCase):
             self.assertEqual(self.invoke("resume", raw=raw)[0], 2)
 
     def test_model_missing_or_invalid_does_not_start(self):
-        for model in ({}, {"roles": {"planning": {"order": []}}}):
+        for model in ('{}', json.dumps({"roles": {"planning": {"order": []}}}), 'not JSON', None):
             self.reset_calls()
-            self.models.write_text(json.dumps(model))
-            self.assertEqual(self.invoke("resume", self.resume())[0], 2)
+            if model is None:
+                self.models.unlink()
+            else:
+                self.models.write_text(model)
+            self.assertEqual(self.invoke("resume", self.resume())[0], 10)
             self.assertEqual(len(self.calls()), 1)
 
     def test_mapping_renames_all_fields_and_enums(self):
@@ -332,6 +460,13 @@ class Hooks(unittest.TestCase):
         self.assertEqual((code, result["new_handled"]), (0, True))
         self.assertEqual(len(self.calls()), 2)
         self.reset_calls()
+        for hook, data in (("action", self.action()), ("resume", self.resume())):
+            if hook == "action":
+                data["answers"] = {"question_id": "merge", "option": "yes"}
+            else:
+                data["ask"]["answers"] = {"question_id": "merge", "option": "yes"}
+            self.assertEqual(self.invoke(hook, translate(data))[0], 2)
+        self.assertEqual(self.calls(), [])
         data = self.resume()
         data["ask"]["action"] = {"status": "succeeded"}
         self.assertEqual(self.invoke("resume", translate(data))[0], 0)
@@ -339,10 +474,17 @@ class Hooks(unittest.TestCase):
 
     def test_invalid_mapping_fails_closed(self):
         path = self.root / "fields.json"
-        path.write_text('{}')
         self.env["ATOLL_ASK_FIELDS_FILE"] = str(path)
-        for hook, data in (("action", self.action()), ("resume", self.resume())):
-            self.assertEqual(self.invoke(hook, data)[0], 2)
+        for contents in ('{}', 'not JSON', '[' * 10000 + '0' + ']' * 10000, None):
+            if contents is None:
+                path.unlink()
+            else:
+                path.write_text(contents)
+            for hook, data in (("action", self.action()), ("resume", self.resume())):
+                code, result = self.invoke(hook, data)
+                self.assertEqual(code, 2)
+                self.assertEqual(result.get("status", "failed"), "failed")
+                self.assertFalse(result.get("handled", False))
         self.assertEqual(self.calls(), [])
 
 

@@ -96,8 +96,9 @@ class Contract:
 
     def answers(self, value):
         if isinstance(value, dict):
-            require(all(string(k) and string(v) for k, v in value.items()),
-                    "answers must map question ids to option strings")
+            require(set(value) != {self.key("question_id"), self.key("option")},
+                    "single answer entry must be in a list")
+            require(all(string(k) for k in value), "invalid answer question id")
             return value
         require(isinstance(value, list), "answers must be an object or list")
         result = {}
@@ -105,10 +106,18 @@ class Contract:
             require(isinstance(answer, dict) and set(answer) == {
                 self.key("question_id"), self.key("option")}, "invalid answer entry")
             question, option = self.get(answer, "question_id"), self.get(answer, "option")
-            require(string(question) and string(option), "invalid answer strings")
+            require(string(question), "invalid answer question id")
             require(question not in result, "duplicate answer question id")
             result[question] = option
         return result
+
+
+def output(contract, **values):
+    """Use standard wire names when no valid mapping could be loaded."""
+    if contract is None:
+        print(json.dumps(values, separators=(",", ":"), ensure_ascii=True))
+    else:
+        contract.output(**values)
 
 
 def allowlist():

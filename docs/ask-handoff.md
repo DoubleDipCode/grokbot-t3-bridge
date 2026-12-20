@@ -53,7 +53,10 @@ without checking its effects. Reconcile an uncertain T3 launch before retrying.
    Input is an object with `on_approve` and `answers`, as in the example above
    plus `"answers": {"merge": "yes"}`. Answers also accept a list of
    `{"question_id":"merge","option":"yes"}` entries. Duplicate keys, duplicate
-   question IDs, extra list-entry fields, and non-string options fail validation.
+   question IDs, empty question IDs, and extra list-entry fields fail validation.
+   A single list-entry object outside a list is rejected as ambiguous. Only the
+   answer for `when.question_id` must be a string; other questions can contain
+   any JSON value. A missing when-question answer skips the action.
 2. Read exactly one JSON output line: `{"type":"merge_pr","status":"succeeded",
    "detail":"action completed"}`. A missing or invalid action type is `null`.
    Report these fields back to Atoll's ask action endpoint through the runner's
@@ -61,7 +64,11 @@ without checking its effects. Reconcile an uncertain T3 launch before retrying.
    not send an HTTP request. Runtime refusals and command failures use `failed`;
    denied actions use `not_allowed`; no action or a nonmatching answer uses
    `skipped`. Malformed input exits **2** with `failed` and runs no commands;
-   ordinary results exit **0**. A mismatch says `answer was not yes`.
+   ordinary results exit **0**. A mismatch says `answer was not yes`. Command
+   timeouts retain the action type and report `failed` with `outcome unknown
+   (timeout); reconcile before retrying`. Command launch errors also retain the
+   type, exit **0**, and report `failed` with a short `local setup error` detail.
+   If the field mapping cannot be loaded, failures use the standard output names.
 3. Before the normal thread send, call `scripts/atoll-ask-resume` with the
    complete delivery payload (stdin or `--file`). For example:
 
@@ -78,16 +85,23 @@ without checking its effects. Reconcile an uncertain T3 launch before retrying.
    ```
 
    The hook prints one JSON decision line. Exit **0** means handled: the runner
-   **must not wake the old thread**. Exit **10** means not handled: keep the old
-   send path. Exit **2** means malformed: log the detail and also use the old
-   send path. Successful handled output includes `settle_old_thread` with the
-   old thread ID; this records the agent convention, it does not settle via CLI.
+   **must not wake the old thread**. Exit **3** means the launch is uncertain:
+   **do not resend**; alert a human and reconcile the launch before retrying.
+   It prints `{"handled":"uncertain","detail":"...","thread_id":"old-thread-id"}`.
+   Any other exit code (**10**, **2**, or an unexpected code) means use today's
+   `t3 thread send` path and log the detail. Exit **10** is reserved for decisions
+   made before calling `thread start`; exit **2** reports input or unexpected
+   errors before that call. Once `thread start` is invoked, a nonzero result,
+   timeout, or exception returns **3**. Successful handled output includes
+   `settle_old_thread` with the old thread ID; this records the agent convention,
+   it does not settle via CLI.
 
 An action with status `succeeded` completes the flow with no model and no T3
 commands. Every other action state, or an absent action, starts a fresh thread.
 The hook reads `thread.projectId` from `t3 thread show <thread_id> --json`.
-If that project cannot be found, it exits 10. The hook then uses the first entry
-in `roles.planning.order` from `~/.agents/model-routing.json` and calls:
+If that project cannot be found or model routing is unusable, it exits 10.
+The hook uses the first entry in `roles.planning.order` from
+`~/.agents/model-routing.json` and calls:
 
 ```text
 t3 thread start --provider <instanceId> --model <model> --option <id>=<value> ... --title "Resume <ask id or issue>" <projectId> -
