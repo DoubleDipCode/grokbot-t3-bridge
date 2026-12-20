@@ -2,6 +2,7 @@
   "fields": {
     "ask": "ask",
     "handoff": "handoff",
+    "message": "message",
     "question_id": "question_id",
     "option": "option",
     "answers": "answers",

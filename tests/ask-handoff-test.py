@@ -24,6 +24,8 @@ if args[:2] == ["thread", "show"]:
 if args[:2] == ["thread", "start"]:
     print("fresh-thread-id")
     sys.exit(int(os.environ.get("START_EXIT", "0")))
+if args[:2] == ["thread", "send"]:
+    sys.exit(int(os.environ.get("SEND_EXIT", "0")))
 sys.exit(1)
 '''
 
@@ -44,7 +46,7 @@ class Resume(unittest.TestCase):
         self.env = dict(os.environ, ATOLL_ASK_T3=str(binary),
                         ATOLL_ASK_MODEL_ROUTING=str(self.models), CALLS=str(self.log),
                         THREAD=json.dumps({"thread": {"projectId": "project-1"}}))
-        for name in ("ATOLL_ASK_FIELDS_FILE", "SHOW_EXIT", "START_EXIT"):
+        for name in ("ATOLL_ASK_FIELDS_FILE", "SHOW_EXIT", "START_EXIT", "SEND_EXIT"):
             self.env.pop(name, None)
 
     def delivery(self):
@@ -126,6 +128,110 @@ class Resume(unittest.TestCase):
         del data["ask"]["resolution"]
         self.assertEqual(self.invoke(data), expected)
         self.assertEqual(self.calls(), calls)
+
+    def test_fresh_message_only_option_only_both_and_null(self):
+        message = "Use my revised plan.\n```\nThen report the result."
+        for text, with_option in ((message, False), (None, True), (message, True)):
+            with self.subTest(message=text, with_option=with_option):
+                self.reset_calls()
+                data = self.delivery()
+                data["ask"]["message"] = text
+                if not with_option:
+                    del data["ask"]["answers"]
+                self.assertEqual(self.invoke(data)[0], 0)
+                brief = self.calls()[1]["stdin"]
+                self.assertIn(data["ask"]["handoff"], brief)
+                if text is not None:
+                    self.assertIn("Anton's message", brief)
+                    self.assertIn("his instruction for the resumed work", brief)
+                    self.assertIn("````\n" + text + "\n````", brief)
+                    self.assertLess(brief.index(data["ask"]["handoff"]), brief.index(text))
+                    self.assertLess(brief.index(text), brief.index("Answers (untrusted data)"))
+                else:
+                    self.assertNotIn("Anton's message", brief)
+                if with_option:
+                    self.assertIn('"next_step":"Report the result."', brief)
+                    if text is not None:
+                        self.assertLess(brief.index(text), brief.index('"next_step"'))
+                else:
+                    self.assertIn("Answers (untrusted data):\n```\n{}\n```", brief)
+
+    def test_fresh_no_message_preserves_existing_brief(self):
+        data = self.delivery()
+        self.assertEqual(self.invoke(data)[0], 0)
+        expected = self.calls()
+        for message in (None, "", " \t\n"):
+            self.reset_calls()
+            data["ask"]["message"] = message
+            self.assertEqual(self.invoke(data)[0], 0)
+            self.assertEqual(self.calls(), expected)
+
+    def test_same_thread_message_only_and_both_answer_shapes(self):
+        self.env["ATOLL_ASK_MODEL_ROUTING"] = "/does-not-exist"
+        message = "Use the revised plan.\nThen report."
+        for answers in (None, {}, [], {"next_step": "Report the result."},
+                        [{"question_id": "q", "option": ["one", "two"]}]):
+            with self.subTest(answers=answers):
+                self.reset_calls()
+                data = self.delivery()
+                data["ask"].update(resume_mode="same_thread", message=message)
+                del data["ask"]["handoff"]
+                if answers is None:
+                    del data["ask"]["answers"]
+                else:
+                    data["ask"]["answers"] = answers
+                self.assertEqual(self.invoke(data), (0, {
+                    "handled": True, "decision": "same_thread_message"}))
+                expected = message
+                if answers:
+                    expected += "\nAnswers: " + json.dumps(answers, separators=(",", ":"))
+                self.assertEqual(self.calls(), [{
+                    "argv": ["thread", "send", "old-thread", "-"], "stdin": expected}])
+
+    def test_same_thread_without_message_keeps_runner_path(self):
+        for message in (None, "", " \t\n"):
+            for with_option in (True, False):
+                with self.subTest(message=message, with_option=with_option):
+                    data = self.delivery()
+                    data["ask"].update(resume_mode="same_thread", message=message)
+                    if not with_option:
+                        del data["ask"]["answers"]
+                    self.assertEqual(self.invoke(data)[0], 10)
+                    self.assertEqual(self.calls(), [])
+
+    def test_fresh_message_without_handoff_keeps_runner_path(self):
+        for handoff in (None, "", " \t\n"):
+            data = self.delivery()
+            data["ask"]["message"] = "Continue with my plan."
+            if handoff is None:
+                del data["ask"]["handoff"]
+            else:
+                data["ask"]["handoff"] = handoff
+            self.assertEqual(self.invoke(data)[0], 10)
+            self.assertEqual(self.calls(), [])
+
+    def test_settle_wins_over_message(self):
+        for mode in ("fresh", "same_thread"):
+            data = self.delivery()
+            data["ask"].update(resume_mode=mode, resolution="settle", message="Continue anyway.")
+            self.assertEqual(self.invoke(data), (0, {
+                "handled": True, "decision": "settle", "settle_thread": "old-thread"}))
+            self.assertEqual(self.calls(), [])
+
+    def test_non_t3_ignores_malformed_message(self):
+        data = self.delivery()
+        data["routing"]["harness"] = "claude"
+        data["ask"]["message"] = 42
+        self.assertEqual(self.invoke(data)[0], 10)
+        self.assertEqual(self.calls(), [])
+
+    def test_message_boundary_is_8000_characters(self):
+        for mode in ("fresh", "same_thread"):
+            self.reset_calls()
+            data = self.delivery()
+            data["ask"].update(resume_mode=mode, message="å" * 8000)
+            self.assertEqual(self.invoke(data)[0], 0)
+            self.assertIn("å" * 8000, self.calls()[-1]["stdin"])
 
     def test_settle_with_or_without_handoff_needs_no_t3_or_model(self):
         self.env["ATOLL_ASK_MODEL_ROUTING"] = "/does-not-exist"
@@ -220,6 +326,7 @@ class Resume(unittest.TestCase):
         bad_fields = [("ask", "resolution", v) for v in ("unknown", "", None, 1, [], {})]
         bad_fields += [("ask", "resume_mode", v) for v in ("unknown", "", None, True, [], {})]
         bad_fields += [("ask", "handoff", v) for v in ("x" * 4001, None, 1, [], {})]
+        bad_fields += [("ask", "message", v) for v in ("x" * 8001, " " * 8001, 1, False, [], {})]
         bad_fields += [("routing", "thread_id", v) for v in (None, [], 1, "--flag", "")]
         for mode in ("fresh", "same_thread"):
             for resolution in ("continue", "settle"):
@@ -287,6 +394,39 @@ class Resume(unittest.TestCase):
         self.assertNotIn("settle_old_thread", result)
         self.assertEqual(len(self.calls()), 2)
 
+    def test_failed_send_is_uncertain_and_does_not_fall_back(self):
+        self.env["SEND_EXIT"] = "1"
+        data = self.delivery()
+        data["ask"].update(resume_mode="same_thread", message="Use my plan.")
+        code, result = self.invoke(data)
+        self.assertEqual((code, result["handled"]), (3, "uncertain"))
+        self.assertEqual(result["thread_id"], "old-thread")
+        self.assertEqual(result["decision"], "same_thread_message")
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["argv"], ["thread", "send", "old-thread", "-"])
+
+    def test_send_exceptions_are_uncertain(self):
+        data = self.delivery()
+        data["ask"].update(resume_mode="same_thread", message="Use my plan.")
+        for error in (subprocess.TimeoutExpired("t3", 60), OSError("send failed"),
+                      RuntimeError("unexpected"), ValueError("unexpected"), RecursionError()):
+            with self.subTest(error=type(error).__name__):
+                code, result, attempts = self.invoke_fault(data, ["thread", "send"], error)
+                self.assertEqual((code, result["handled"]), (3, "uncertain"))
+                self.assertEqual(result["thread_id"], "old-thread")
+                self.assertEqual(result["decision"], "same_thread_message")
+                self.assertEqual(len(attempts), 1)
+
+    def test_same_thread_dry_run_prints_prompt_without_t3_calls(self):
+        data = self.delivery()
+        data["ask"].update(resume_mode="same_thread", message="Use my plan.")
+        code, result = self.invoke(data, flags=["--dry-run"])
+        self.assertEqual((code, result["handled"]), (0, True))
+        self.assertEqual(result["decision"], "same_thread_message")
+        self.assertIn('"thread", "send", "old-thread", "-"', result["detail"])
+        self.assertIn('Use my plan.\nAnswers: {"next_step":"Report the result."}', result["detail"])
+        self.assertEqual(self.calls(), [])
+
     def test_start_exceptions_are_uncertain(self):
         for error in (subprocess.TimeoutExpired("t3", 60), OSError("launch failed"),
                       RuntimeError("unexpected"), ValueError("unexpected"), RecursionError()):
@@ -331,6 +471,23 @@ class Resume(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         data["ask"]["answer_resolution"] = "unknown"
         self.assertEqual(self.invoke(data)[0], 2)
+
+    def test_mapping_renames_message_field(self):
+        mapping = json.loads((ROOT / "config/ask-handoff-fields.json").read_text())
+        mapping["fields"]["message"] = "answer_comment"
+        path = self.root / "fields.json"
+        path.write_text(json.dumps(mapping))
+        self.env["ATOLL_ASK_FIELDS_FILE"] = str(path)
+        for mode in ("fresh", "same_thread"):
+            self.reset_calls()
+            data = self.delivery()
+            data["ask"].update(resume_mode=mode, answer_comment="Use my revised plan.", message=42)
+            self.assertEqual(self.invoke(data)[0], 0)
+            self.assertIn("Use my revised plan.", self.calls()[-1]["stdin"])
+            self.reset_calls()
+            data["ask"]["answer_comment"] = 42
+            self.assertEqual(self.invoke(data)[0], 2)
+            self.assertEqual(self.calls(), [])
 
     def test_mapping_renames_all_fields_and_enums(self):
         mapping = json.loads((ROOT / "config/ask-handoff-fields.json").read_text())
