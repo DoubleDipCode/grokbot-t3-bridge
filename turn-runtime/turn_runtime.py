@@ -1370,7 +1370,10 @@ def status(paths):
     if database.exists():
         db = sqlite3.connect(f'file:{urllib.parse.quote(str(database.resolve()))}?mode=ro', uri=True, timeout=5)
         try:
-            started = "EXISTS (SELECT 1 FROM posted WHERE start = turns.key || '#' || turns.cycle)"
+            # Right after an upgrade the service may not have moved the old `starts` table yet.
+            old = not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'posted'").fetchone()
+            table, column = ('starts', 'id') if old else ('posted', 'start')
+            started = f"EXISTS (SELECT 1 FROM {table} WHERE {column} = turns.key || '#' || turns.cycle)"
             turns = db.execute(f"SELECT count(*) FROM turns WHERE phase = 'open' "
                                f"OR phase = 'gated' AND {started}").fetchone()[0]
             waiting = db.execute(f"SELECT count(*) FROM turns WHERE phase = 'gated' AND NOT {started}").fetchone()[0]

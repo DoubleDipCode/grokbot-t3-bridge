@@ -9,6 +9,8 @@ The poll and the sender are driven step by step with an injected clock; a few te
 real program and the control script (with a fake systemctl and a temporary HOME). Nothing here reads
 real paths or leaves loopback.
 """
+import contextlib
+import io
 import http.server
 import importlib.util
 import json
@@ -1837,6 +1839,12 @@ CREATE TABLE IF NOT EXISTS pauses (profile TEXT PRIMARY KEY, until REAL NOT NULL
 
 
 class Upgrade(Gated):
+    def status(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tr.status(tr.Paths({'HOME': str(self.state), 'GROKBOT_TURN_DIR': str(self.state)}))
+        return out.getvalue()
+
     def test_a_state_file_of_the_version_before(self):
         """T1: a turn with an accepted start, still running. T2: a turn that ended, its start without an answer
         and its end, with a status word, still queued."""
@@ -1861,7 +1869,11 @@ class Upgrade(Gated):
         db.execute("INSERT INTO outbox(thread_id, turn_key, bot, event_id, data, created) VALUES "
                    "('T2', 'R2', 'grokky', ?, ?, ?)", (str(uuid.uuid4()), json.dumps(old), now))
         db.close()
+        before = self.status()                                 # `on` asks at once, the service may not be up yet
+        self.assertRegex(before, r'open turns:  1\n')
+        self.assertRegex(before, r'outbox:      1\n')
         app = self.app()
+        self.assertEqual(self.status(), before)
         [queued] = self.step(app)
         self.assertEqual((queued['thread']['id'], queued['status']), ('T2', 'ended'))
         self.update_run('R1', 'completed')
