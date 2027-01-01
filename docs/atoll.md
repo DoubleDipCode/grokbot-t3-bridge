@@ -23,7 +23,8 @@ GROKBOT_ATOLL_SHADOW_BOTS="tidey"
 
 A turn end that the bot is not pinged for (`waiting`, or the same status again)
 is still sent to Atoll with `deliver: false`, so the execution state stays
-current. The hook sends no `turn_started` event yet.
+current. The hook sends no `turn_started` event yet. The tool and model of each turn are reported by a
+separate service: [turn-runtime.md](turn-runtime.md).
 
 ## Key
 
