@@ -53,8 +53,9 @@ Prefix `orchestration_v2_projection_`:
 ## Own state
 
 `state.sqlite` (mode 600, WAL) next to the service: `meta` (last error), `turns` (run key, thread, parent,
-ancestors, bot, phase, reported tool/model, event count, the run of an accepted start), `threads` (last seq,
-owner profile), `outbox` (events waiting), `sends` and `pauses` (limits that a restart must respect).
+ancestors, bot, phase, reported tool/model, event count), `starts` (what Atoll has or may have of a start: run,
+profile, event ids), `threads` (last seq, owner profile), `outbox` (events waiting), `sends` and `pauses`
+(limits that a restart must respect).
 One transaction covers "turn changed" and "event queued", so a crash neither repeats nor loses an event.
 Event ids are UUIDv5 of (run key, event number), so a resend of the same event has the same id.
 
@@ -67,36 +68,48 @@ For a thread that is linked to a task and has no run, a turn event CREATES an At
    `GET {base}/api/orgs/{org}/executions?active=true&limit=100&offset=N`, all pages up to `total`. (No
    `agent_member_id`: Atoll takes only a member UUID there, and an agent key already lists its own runs.)
    Active = an item with `routing.harness` `t3`, `routing.thread_id` the thread, state
-   `assigned|running|waiting|needs_human`. An item without `routing` does not count.
+   `assigned|running|waiting|needs_human`, and **made for the thread**: `harness_kind` `t3` and
+   `external_run_id` the thread id. That closes the race between the read and the POST: when the agent closes
+   such a run in between, Atoll finds the same row by `(harness_kind, external_run_id)` and refuses with
+   `execution_thread_closed`. A run that holds the thread by its routing alone counts as no run (starts, model
+   changes and ends): once closed Atoll forgets it and makes a new one.
 2. **No run:** queue and send nothing, keep the turn tracked, look again every 15 s while it is active. When
    the run appears, send `turn_started` with T3's real start time, the same `turn_id` and the model that runs
    now. A turn that ends before a run was seen sends nothing at all.
 3. **Sub-agent** (relationship `subagent`, also provider-native): send when an ancestor (up to 5 levels) has
    an active run AND the child has no task link of its own: `GET .../agent-threads?thread_id=<child>` with the
-   same profile returns no row, or rows with `issue_id` null. A linked child needs its own run. Checked before
-   every start. Always send `thread.parent_id`, never an issue.
+   same profile returns no row, or rows with `issue_id` null. The ancestor's run may hold it by routing alone:
+   the child's event is unlinked, so nothing can be created. A linked child needs its own run, made for it.
+   Checked before every start. Always send `thread.parent_id`, never an issue.
 4. **Before each send** (also a retry, a replay and `--close-open`) what was read is at most 10 s old. Gate
    closed for a `turn_started`: drop it and mark the turn not started, so that it can start again.
-5. **`turn_ended`:** only for a turn whose start Atoll accepted. Run still active: send. Else read
-   `GET .../executions/<run of the start>` and send once only when Atoll is certain to refuse it
-   (`execution_thread_closed`; a 202 or a 409 `EXECUTION_THREAD_CLOSED` is the normal answer, no retry):
-   - the run was made for the thread (`harness_kind` `t3`, `external_run_id` the thread id), and
-   - it is `cancelled`, or it is `succeeded`/`failed` and no event closed it: the events of its task
-     (`GET .../agent-threads?issue=<id>`) hold no `applied_succeeded`/`applied_failed` for the run (with 200
-     events or more, that cannot be ruled out).
+5. **Posted without an answer.** Before each POST the event is written down as posted, in the transaction that
+   counts the post. No answer, 408, 5xx or a crash before the answer is stored leave the turn "maybe
+   accepted", with the run, profile and event ids, even when the start is then dropped (same for a model
+   change). A definite refusal (4xx) removes it, unless an earlier try of that event had no answer.
+6. **`turn_ended`:** only for a turn whose start Atoll accepted or may have. A start without an answer first
+   needs the newest-event check below, whatever the run does. Then: the thread's own run active: send.
+   Else send once only when both are true, each read afresh:
+   - the run of the start is closed (`cancelled`, `succeeded` or `failed`) and made for the thread
+     (`GET .../executions/<id>`), and
+   - the newest event of the thread (`GET .../agent-threads?thread_id=<id>`, the row's `events[0].event_id`)
+     is one of this service: the last one of the turn that Atoll accepted, or one posted after it without an
+     answer. Then no other sender's event, which could have closed a run, came after ours.
 
-   In every other case Atoll opens a NEW run on that event (a run held by routing alone; a run that a hook's
-   `done` or `failed` closed), so nothing is sent. Sub-agent end: send when the child still has no task link,
-   whatever the parent's run does.
-6. **Unknown = nothing.** A failed, partial or unparsable read keeps the event; it is checked later with
+   No row, no event or another event: withhold; that sender's event already ended the turn in Atoll. A missing
+   field or a failed read is unknown (rule 7). A 202 or a 409 `EXECUTION_THREAD_CLOSED` is the normal answer
+   to such an end: no retry. That rule is about Atoll's refusal. After an outage (no answer, 5xx) the same
+   `event_id` is sent again, and the gate runs again first. Sub-agent end: send when the child still has no
+   task link, whatever the parent's run does.
+7. **Unknown = nothing.** A failed, partial or unparsable read keeps the event; it is checked later with
    backoff until the normal expiry. Never guess.
-7. **Profile** (tidey): the one whose active run has the thread or the ancestor. The message text is not read.
+8. **Profile** (tidey): the one whose active run has the thread or the ancestor. The message text is not read.
    The 403 fallback and the owner memory stay.
-8. **Reads:** at most 30 a minute per profile, shared by all threads; none for a profile with no open turn and
+9. **Reads:** at most 30 a minute per profile, shared by all threads; none for a profile with no open turn and
    no queued event. 429 pauses the profile.
-9. **dry-run** does the same reads and logs the decision (`would-send`, `skip no-run`, `skip unknown`), never a
-   POST.
-10. **Order:** strict per thread, `turn_started` first, `seq` always higher.
+10. **dry-run** does the same reads and logs the decision (`would-send`, `skip no-run`, `skip unknown`), never a
+    POST. For a closed run it always logs `skip no-run` for the end: Atoll has no event of this service.
+11. **Order:** strict per thread, `turn_started` first, `seq` always higher.
 
 ## Events
 
@@ -211,17 +224,27 @@ VMG skipped (not listed; listed but org not allowed), dry-run sends no POST, off
 locked or missing, exact key set of the body, no title / path / branch / text / key in body, log or state, key
 not in the process arguments.
 
-Run gate: no run = no event; run registered mid-turn; one end for a closed run (202 and 409); no end after a
-hook event or for a run held by routing alone; read error, timeout, bad JSON, incomplete page; run closed while
-a start waits; replay after downtime; sub-agent under an active parent; with its own link and no run; without an
-active ancestor; run of another thread or without routing; more than 100 active runs; 30 reads a minute; tidey
-and tidey-code by their run.
+Run gate: no run = no event; run registered mid-turn; one end for a closed run (202 and 409); an own run
+closed between the read and the POST (start, model change, end); a run held by routing alone: no POST at all; no
+end after another sender's event, also with an older cancelled and a newer event-closed run; the task timeline
+is not read; no row or no event = withheld, a missing field = unknown; lost response then cancelled, with and
+without a restart = one end; crash between POST and answer; start that never arrived or was refused = no end;
+503 on a closed-run end; child under a routing-only ancestor run; read error, timeout, bad JSON, incomplete
+page; run closed while a start waits; replay after downtime; sub-agent under an active parent, with its own link
+and no run, without an active ancestor; run of another thread or without routing; more than 100 active runs; 30
+reads a minute; tidey and tidey-code by their run.
 
 ## Known limits of the run gate
 
+- A run that holds a thread by its routing alone (made first and routed later) gets no events. Runs registered
+  with `execution create --register-thread`, by an ask or by an agent event are made for the thread.
+- Between the read and the POST, only the agent's own close is harmless. When ANOTHER program sends a finishing
+  event (`done`, `failed`) for the same thread within those seconds, Atoll can open a new run. Full protection
+  needs an Atoll change: an event field such as "existing run only". On 2027-01-01 no other sender was active
+  on the devbox (the hooks have tidey in shadow mode but no Atoll key).
+- An end is withheld when another sender's event came after ours, which already ended the turn. Rarely it is
+  also withheld because that cannot be shown: the thread was moved to another task, or its run cannot be read.
 - Comments written before the run is registered get no label.
 - A later subscription to the MCP event `execution.state_changed` would receive a push for each state change
   that these events cause (there are none on 2027-01-01).
 - A run that the agent forgets to close stays `waiting`.
-- A run that closes in the seconds between the read and the POST can still be followed by a new one: Atoll has
-  no "only if a run exists" field on an event.

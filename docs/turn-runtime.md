@@ -60,21 +60,28 @@ nothing when it does not know.
 
 | Case | What is sent |
 | --- | --- |
-| The thread has an active run | Start, model changes, end |
+| The thread has an active run that was made for it | Start, model changes, end |
+| Its run holds it by routing alone | Nothing |
 | No run yet | Nothing. It looks again every 15 seconds; a run registered mid-turn gets the start with the real start time |
 | The turn ends before a run is seen | Nothing at all |
-| Sub-agent with no task link of its own, under a parent (up to 5 levels) with a run | Start and end, with the parent thread id |
+| Sub-agent with no task link of its own, under a parent (up to 5 levels) with any run | Start and end, with the parent thread id |
 | Sub-agent with its own task link | As a main thread: only with its own run |
-| The run was closed during the turn | One end, only when Atoll is certain to refuse it: a run made for this thread that was cancelled, or that was closed without an event. Else nothing |
+| The run was closed during the turn | One end, only when the run was made for the thread and the thread's newest event in Atoll is still one of this service. Else nothing |
+| A start got no answer (network, 5xx, a crash) | Its end only when Atoll shows that start as the thread's newest event |
 | A read fails or is incomplete | Nothing for now; tried again later |
 
-Atoll opens a new run for an event that follows a run which a hook's `done` or `failed` closed, and for a run
-that holds the thread only through its routing. Those ends are therefore not sent.
+**Made for the thread** means `harness_kind` is `t3` and `external_run_id` is the thread id. Atoll finds such a
+run again after it is closed and refuses the event, so a close by the agent between the read and the send does
+no harm. A run that holds a thread by its routing alone is forgotten once closed, and the next event would make
+a new one. After a run that another program's `done` or `failed` closed, Atoll also opens a new run; so the
+end is not sent when such an event is newer than ours.
 
-The reads are `GET .../executions?active=true`, `GET .../executions/<id>` and `GET .../agent-threads`, at
-most 30 a minute for each profile, and none when a profile has no open turn and no waiting event. What was
-read is at most 10 seconds old when an event goes out. Dry-run does the same reads and logs the decision
-(`would-send`, `skip no-run`, `skip unknown`), without any POST.
+The reads are `GET .../executions?active=true`, `GET .../executions/<id>` and
+`GET .../agent-threads?thread_id=<id>`, at most 30 a minute for each profile, and none when a profile has no
+open turn and no waiting event. What was read is at most 10 seconds old when an event goes out. Dry-run does
+the same reads and logs the decision (`would-send`, `skip no-run`, `skip unknown`), without any POST. One
+difference: for a run that is closed, dry-run always shows `skip no-run` for the end, because Atoll has no
+event of this service to find.
 
 ## What it never sends
 
@@ -124,16 +131,24 @@ add them, add the organization id to `allowed_orgs`, add each bot to `bots` with
 Events wait in a local outbox, in order for each thread, until Atoll takes them. At most 20 events a minute
 go out for each profile, because Atoll allows 60 writes a minute for a key and the bot's own CLI shares it.
 After a 429 the whole profile waits for `Retry-After`; after a 401, or with no key, it waits 15 minutes.
-Other failures are retried with a backoff from 2 seconds to 5 minutes.
+Other failures are retried with a backoff from 2 seconds to 5 minutes, with the same event id and after a new
+look at the run.
 
 ## Limits
 
+- A run that holds a thread by its routing alone (made first and routed later) gets no events. Runs
+  registered with `execution create --register-thread`, by an ask or by an agent event are made for the thread.
+- When **another program** sends a finishing event (`done`, `failed`) for the same thread within the seconds
+  between the read and the send, Atoll can open a new run. Full protection needs an Atoll change: an event
+  field such as "existing run only". The [hooks](hooks.md) are such a program when a bot is in
+  [shadow or live mode](atoll.md) and an Atoll key is stored; on 2027-01-01 none was on the devbox.
+- An end is not sent when another program's event came after ours: that event already ended the turn in
+  Atoll. Rarely it is also held back because this cannot be shown (the thread was moved to another task, or
+  its run cannot be read).
 - Comments written before the run is registered get no label.
 - A run that the agent forgets to close stays `waiting`.
 - A later subscription to the MCP event `execution.state_changed` would receive a push for each state change
   that these events cause (there are none on 2027-01-01).
-- A run that closes in the seconds between the read and the send can still be followed by a new run: Atoll
-  has no "only if a run exists" field on an event.
 - A turn of more than 60 minutes with no event is flagged `stalled` in Atoll until it ends. That is
   Atoll's rule. The flag sends nothing and moves no run.
 - A run on another machine (T3 `remote` sub-agents) is not reported.
