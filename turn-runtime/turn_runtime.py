@@ -65,13 +65,14 @@ TIMEOUT = 5
 WORKERS = 4
 RUN_CHECK = 15           # seconds between looks for the run of a turn that has none
 SNAPSHOT_AGE = 10        # what is read from Atoll counts this long before a send
+LINK_AGE = 2             # "this sub-agent has no task link" counts only this long
 READ_RATE = 30           # reads a minute per profile
 PAGES = 20               # of 100 active runs: more than that counts as unknown
 READ_MAX = 4 << 20
 ANCESTORS = 5
 
-# Of an outbox row (o): does it belong to a start that Atoll certainly took?
-ACCEPTED = "EXISTS (SELECT 1 FROM starts WHERE id = json_extract(o.data, '$.start') AND accepted)"
+# Of an outbox row (o): does it belong to a start that Atoll has, or may have (a POST without an answer)?
+HELD = "EXISTS (SELECT 1 FROM starts WHERE id = json_extract(o.data, '$.start'))"
 
 
 def field(path):
@@ -412,9 +413,9 @@ class Store:
         self.run('INSERT INTO outbox(thread_id, turn_key, bot, event_id, data, created) VALUES (?,?,?,?,?,?)',
                  turn['thread_id'], turn['key'], turn['bot'],
                  str(uuid.uuid5(NAMESPACE, f"{turn['key']}\n{turn['n']}")), json.dumps(data), now)
-        # Bounded: whole turns go, never accepted ones first.
+        # Bounded: whole turns go, those whose start Atoll cannot have first.
         while self.one('SELECT count(*) AS n FROM outbox')['n'] > OUTBOX_MAX:
-            victim = self.one(f'SELECT turn_key AS key FROM outbox o ORDER BY {ACCEPTED}, id LIMIT 1')
+            victim = self.one(f'SELECT turn_key AS key FROM outbox o ORDER BY {HELD}, id LIMIT 1')
             self.run('DELETE FROM outbox WHERE turn_key = ?', victim['key'])
             log('outbox full, dropped the events of one turn')
         return at
@@ -731,11 +732,11 @@ class Tracker:
     def maintain(self):
         now = self.clock()
         with self.store.tx() as store:
-            for row in store.all(f'SELECT turn_key AS key, max({ACCEPTED}) AS accepted, min(created) AS oldest '
+            for row in store.all(f'SELECT turn_key AS key, max({HELD}) AS held, min(created) AS oldest '
                                  'FROM outbox o GROUP BY turn_key'):
-                if not row['accepted'] and row['oldest'] < now - UNSTARTED_TTL:
+                if not row['held'] and row['oldest'] < now - UNSTARTED_TTL:
                     store.run('DELETE FROM outbox WHERE turn_key = ?', row['key'])
-                    self.log('expired the events of a turn whose start was never accepted')
+                    self.log('expired the events of a turn whose start Atoll cannot have')
             store.run('DELETE FROM outbox WHERE created < ?', now - ACCEPTED_TTL)
             store.run("DELETE FROM turns WHERE phase = 'done' AND done_at < ? AND key NOT IN "
                       '(SELECT turn_key FROM outbox)', now - REMEMBER)
@@ -859,11 +860,17 @@ class Gate:
         self.cache = {}
         self.locks = {}
         self.guard = threading.Lock()
-        self.local = threading.local()    # oldest: age of what this thread's current answer rests on
+        # Of this thread's current start() or end(): oldest = age of what the answer rests on,
+        # unlinked = age of "the sub-agent has no task link", when it rests on that.
+        self.local = threading.local()
+
+    def begin(self):
+        self.local.oldest, self.local.unlinked = self.clock(), None
 
     def stale(self):
         """Is the last start() or end() of this thread too old to send on by now?"""
-        return self.clock() - self.local.oldest > SNAPSHOT_AGE
+        now, unlinked = self.clock(), self.local.unlinked
+        return now - self.local.oldest > SNAPSHOT_AGE or unlinked is not None and now - unlinked > LINK_AGE
 
     def read(self, choice, path, gone=()):
         """One GET. None for a status in `gone`; Unknown for anything but a whole JSON object."""
@@ -944,14 +951,17 @@ class Gate:
         return self.cached(choice, 'runs', fetch)
 
     def linked(self, choice, thread_id):
-        """Does the thread have a task link of its own?"""
-        def fetch():
-            data = self.read(choice, f"agent-threads?thread_id={urllib.parse.quote(thread_id, safe='')}&limit=100")
-            rows = each(data.get('threads'))
-            if not all('issue_id' in row for row in rows):
-                raise Unknown()
-            return any(row['issue_id'] is not None for row in rows)
-        return self.cached(choice, f'link {thread_id}', fetch)
+        """Does the thread have a task link of its own? Never cached, and always the last read before a
+        POST: a person can link a thread at any moment, and an event then creates a run."""
+        asked = self.clock()
+        data = self.read(choice, f"agent-threads?thread_id={urllib.parse.quote(thread_id, safe='')}&limit=100")
+        rows = each(data.get('threads'))
+        if not all('issue_id' in row for row in rows):
+            raise Unknown()
+        linked = any(row['issue_id'] is not None for row in rows)
+        if not linked:
+            self.local.unlinked = asked
+        return linked
 
     def closed_own_run(self, choice, run_id, thread_id):
         """Is this a closed run that was made for the thread? Read afresh."""
@@ -965,12 +975,14 @@ class Gate:
             and run.get('external_run_id') == thread_id
 
     def newest_is_ours(self, choice, thread_id, posted):
-        """Is the newest event Atoll has of the thread one of these? Read afresh. Then no other sender's
-        event, which could have closed a run, came after ours."""
+        """Is the newest event Atoll has of the thread one of these, and did Atoll take no other word since?
+        Read afresh. Then no other sender's event, which could have closed a run, came after ours."""
         data = self.read(choice, f"agent-threads?thread_id={urllib.parse.quote(thread_id, safe='')}&limit=100")
         row = next((r for r in each(data.get('threads'))
                     if r.get('harness') == 't3' and r.get('thread_id') == thread_id), None)
-        if row is None:
+        # "Newest" goes by time, but Atoll also takes an event that is older in time and higher in number
+        # (a slow hook). The word of the last event it took shows that: ours are `running` and STATUSES.
+        if row is None or row.get('last_status_word') not in ('running', *STATUSES):
             return False
         events = each(row.get('events'))
         if not events:
@@ -981,7 +993,8 @@ class Gate:
 
     def start(self, thread_id, ancestors, order):
         """(profile, run id) that a turn_started may use, or (None, None) when there is no run."""
-        self.local.oldest, unknown = self.clock(), None
+        self.begin()
+        unknown = None
         for choice in order:
             try:
                 own, routed = self.runs(choice)
@@ -1000,7 +1013,8 @@ class Gate:
 
     def end(self, thread_id, ancestors, start, order):
         """The profile that a turn_ended may use, or None when it must not be sent."""
-        self.local.oldest, unknown = self.clock(), None
+        self.begin()
+        unknown = None
         for choice in order:
             try:
                 # A start without an answer: end it only when Atoll shows that it has it.
@@ -1198,8 +1212,10 @@ class Sender:
                 self.accepted(event, data, choice, run_id)
                 return self.log.event(event['bot'], data, 'would-send')
             until = self.blocked([choice], now, post=True)
-            if until or self.gate.stale():     # slow reads: ask again, with fresh answers
-                return self.defer(event, until or now)
+            if until:
+                return self.defer(event, until)
+            if self.gate.stale():              # slow reads: ask again, with fresh answers
+                return self.retry(event, data, 'skip stale')
             store.count(choice['profile'], 'post', now)
             self.posting(event, data, choice, run_id)
         body = build_body(event['event_id'], data, choice['alias'], not event['no_runtime'])
