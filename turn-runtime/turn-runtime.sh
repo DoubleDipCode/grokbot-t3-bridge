@@ -47,7 +47,7 @@ cmd_on() {
 cmd_off() {
   if ! installed; then echo "Not installed: nothing to turn off."; return 0; fi
   sc disable --now "$NAME" || die "could not stop $NAME"
-  # End what Atoll believes is running. If Atoll is down the events wait for the next `on`.
+  # End each turn that has a start in Atoll. If Atoll is down the events wait for the next `on`.
   python3 "$DIR/turn_runtime.py" --close-open || echo "warning: open turns were not closed" >&2
   echo "Off."
 }
