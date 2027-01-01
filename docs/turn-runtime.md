@@ -66,7 +66,7 @@ nothing when it does not know.
 | The turn ends before a run is seen | Nothing at all |
 | Sub-agent with no task link of its own, under a parent (up to 5 levels) with any run | Start and end, with the parent thread id |
 | Sub-agent with its own task link | As a main thread: only with its own run |
-| The run was closed during the turn | One end, only when the run was made for the thread and the thread's newest event in Atoll is still one of this service. Else nothing |
+| The run was closed during the turn | One end, only when the run was made for the thread, the thread's newest event in Atoll is still one of this service and Atoll took no other status since. Else nothing |
 | A start got no answer (network, 5xx, a crash) | Its end only when Atoll shows that start as the thread's newest event |
 | A read fails or is incomplete | Nothing for now; tried again later |
 
@@ -75,6 +75,8 @@ run again after it is closed and refuses the event, so a close by the agent betw
 no harm. A run that holds a thread by its routing alone is forgotten once closed, and the next event would make
 a new one. After a run that another program's `done` or `failed` closed, Atoll also opens a new run; so the
 end is not sent when such an event is newer than ours.
+
+Whether a sub-agent has a task link is read again before every send, and that answer counts for 2 seconds.
 
 The reads are `GET .../executions?active=true`, `GET .../executions/<id>` and
 `GET .../agent-threads?thread_id=<id>`, at most 30 a minute for each profile, and none when a profile has no
@@ -138,13 +140,17 @@ look at the run.
 
 - A run that holds a thread by its routing alone (made first and routed later) gets no events. Runs
   registered with `execution create --register-thread`, by an ask or by an agent event are made for the thread.
+- A person can link a sub-agent thread to a task by hand at the moment its event is sent. That can create one
+  run. The service looks at the link just before it sends, but only an Atoll change can close this: a field such
+  as "existing run only" on the event, checked in the same transaction.
 - When **another program** sends a finishing event (`done`, `failed`) for the same thread within the seconds
   between the read and the send, Atoll can open a new run. Full protection needs an Atoll change: an event
   field such as "existing run only". The [hooks](hooks.md) are such a program when a bot is in
   [shadow or live mode](atoll.md) and an Atoll key is stored; on 2027-01-01 none was on the devbox.
-- An end is not sent when another program's event came after ours: that event already ended the turn in
-  Atoll. Rarely it is also held back because this cannot be shown (the thread was moved to another task, or
-  its run cannot be read).
+- With a second sender an end can be held back: its event came after ours. When that event did not end the
+  turn (an approval ping, for example), Atoll then shows the thread as `stalled` after 60 minutes, until its
+  next turn. Rarely an end is also held back because nothing can be shown (the thread was moved to another
+  task, or its run cannot be read).
 - Comments written before the run is registered get no label.
 - A run that the agent forgets to close stays `waiting`.
 - A later subscription to the MCP event `execution.state_changed` would receive a push for each state change
@@ -154,8 +160,9 @@ look at the run.
 - A run on another machine (T3 `remote` sub-agents) is not reported.
 - It reads T3's internal database (tested with T3 0.1.18), which is not a public interface. If a T3 update
   changes it, the log shows `poll-error` and nothing is sent until the program is updated.
-- The outbox holds at most 5000 events. Events of a turn whose start Atoll never took are dropped after 24
-  hours; others after 7 days.
+- The outbox holds at most 5000 events. Events of a turn whose start Atoll cannot have (never sent, or
+  refused) are dropped after 24 hours, and first when the outbox is full. Others are kept for 7 days, also
+  when a start got no answer.
 - `off` works for 20 seconds at most. Ends that did not go out (Atoll down, or more than 20 for one
   profile) stay in the outbox until the next `on`. The same holds for events queued before a change from
   `live` to `dry-run`: they go out when the mode is `live` again.

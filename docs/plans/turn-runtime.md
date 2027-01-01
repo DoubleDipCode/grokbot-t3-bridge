@@ -80,7 +80,9 @@ For a thread that is linked to a task and has no run, a turn event CREATES an At
    an active run AND the child has no task link of its own: `GET .../agent-threads?thread_id=<child>` with the
    same profile returns no row, or rows with `issue_id` null. The ancestor's run may hold it by routing alone:
    the child's event is unlinked, so nothing can be created. A linked child needs its own run, made for it.
-   Checked before every start. Always send `thread.parent_id`, never an issue.
+   "No task link" is read afresh for every send (never cached), as the last read before the POST, and counts for
+   2 s at the POST; older, the event waits and is asked about again. Always send `thread.parent_id`, never an
+   issue.
 4. **Before each send** (also a retry, a replay and `--close-open`) what was read is at most 10 s old. Gate
    closed for a `turn_started`: drop it and mark the turn not started, so that it can start again.
 5. **Posted without an answer.** Before each POST the event is written down as posted, in the transaction that
@@ -94,10 +96,14 @@ For a thread that is linked to a task and has no run, a turn event CREATES an At
      (`GET .../executions/<id>`), and
    - the newest event of the thread (`GET .../agent-threads?thread_id=<id>`, the row's `events[0].event_id`)
      is one of this service: the last one of the turn that Atoll accepted, or one posted after it without an
-     answer. Then no other sender's event, which could have closed a run, came after ours.
+     answer; and the row's `last_status_word` is `running`, `waiting`, `milestone` or `idle`. Then no other
+     sender's event, which could have closed a run, came after ours. The word is needed because "newest" goes
+     by time, while Atoll also applies an event that is older in time and higher in `seq`
+     (`record_agent_event` calls an event stale only when both are not newer).
 
-   No row, no event or another event: withhold; that sender's event already ended the turn in Atoll. A missing
-   field or a failed read is unknown (rule 7). A 202 or a 409 `EXECUTION_THREAD_CLOSED` is the normal answer
+   No row, no event, another event or another word: withhold. That is the safe direction: such an event does not
+   always end the turn, but it cannot show that no finishing event came before it. A missing field of the event
+   or a failed read is unknown (rule 7). A 202 or a 409 `EXECUTION_THREAD_CLOSED` is the normal answer
    to such an end: no retry. That rule is about Atoll's refusal. After an outage (no answer, 5xx) the same
    `event_id` is sent again, and the gate runs again first. Sub-agent end: send when the child still has no
    task link, whatever the parent's run does.
@@ -190,8 +196,9 @@ A few worker threads, one job at a time per thread (strict order), 5 s timeout. 
 - No answer, 408, 5xx: retry with backoff 2 s to 5 min, with jitter, `Retry-After` respected.
 - 429: pause that whole profile for `Retry-After` (60 s without one).
 - 401 or no key: pause that profile for 15 minutes. 403: see above. Other 4xx: log and drop.
-- Outbox at most 5000 events. Events of a turn whose start was never accepted expire after 24 h, all of them
-  together. The end of an accepted start is kept for 7 days.
+- Outbox at most 5000 events. Events of a turn whose start Atoll cannot have (never posted, or refused) expire
+  after 24 h, all of them together, and go first when the outbox is full. A start that is accepted, or posted
+  without an answer, and its end are kept for 7 days.
 - Log: one line per event (time, bot, kind, short hash of the thread, tool, model, status word, HTTP code),
   1 MB, 3 files. Never a path, title, text or key.
 
@@ -227,7 +234,9 @@ not in the process arguments.
 Run gate: no run = no event; run registered mid-turn; one end for a closed run (202 and 409); an own run
 closed between the read and the POST (start, model change, end); a run held by routing alone: no POST at all; no
 end after another sender's event, also with an older cancelled and a newer event-closed run; the task timeline
-is not read; no row or no event = withheld, a missing field = unknown; lost response then cancelled, with and
+is not read; no row, no event or another last word = withheld, a missing event field = unknown; a slow `done`
+that looks older but was applied later; the service's own events never have a higher `seq` with an earlier
+time; the sub-agent link read last and young at every send; a lost start through 25 h without Atoll; lost response then cancelled, with and
 without a restart = one end; crash between POST and answer; start that never arrived or was refused = no end;
 503 on a closed-run end; child under a routing-only ancestor run; read error, timeout, bad JSON, incomplete
 page; run closed while a start waits; replay after downtime; sub-agent under an active parent, with its own link
@@ -238,12 +247,17 @@ reads a minute; tidey and tidey-code by their run.
 
 - A run that holds a thread by its routing alone (made first and routed later) gets no events. Runs registered
   with `execution create --register-thread`, by an ask or by an agent event are made for the thread.
+- A person can link a sub-agent thread to a task by hand between the read of its link and the POST. That event
+  can then create one run. The read is the last one and at most 2 s old, but only an Atoll change can close
+  this: "existing run only" on the event, checked in the same transaction.
 - Between the read and the POST, only the agent's own close is harmless. When ANOTHER program sends a finishing
   event (`done`, `failed`) for the same thread within those seconds, Atoll can open a new run. Full protection
   needs an Atoll change: an event field such as "existing run only". On 2027-01-01 no other sender was active
   on the devbox (the hooks have tidey in shadow mode but no Atoll key).
-- An end is withheld when another sender's event came after ours, which already ended the turn. Rarely it is
-  also withheld because that cannot be shown: the thread was moved to another task, or its run cannot be read.
+- With a second sender an end can be withheld: its event came after ours. When that event did not end the turn
+  (an approval ping, for example), Atoll then shows the thread as stalled after 60 minutes, until its next turn.
+  Rarely an end is also withheld because nothing can be shown: the thread was moved to another task, or its run
+  cannot be read.
 - Comments written before the run is registered get no label.
 - A later subscription to the MCP event `execution.state_changed` would receive a push for each state change
   that these events cause (there are none on 2027-01-01).
