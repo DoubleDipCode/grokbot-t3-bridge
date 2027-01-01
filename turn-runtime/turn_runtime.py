@@ -122,8 +122,8 @@ CREATE TABLE IF NOT EXISTS outbox (
   next_at REAL NOT NULL DEFAULT 0, refused TEXT NOT NULL DEFAULT '', no_runtime INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS outbox_thread ON outbox(thread_id, id);
 CREATE INDEX IF NOT EXISTS outbox_turn ON outbox(turn_key);
--- A start that was posted. cycle: `off` then `on` starts a turn a second time. since: when it was first
--- posted. ids: the turn_started events posted for it.
+-- A start that was posted. cycle: `off` then `on` starts a turn a second time. since: the turn's start, or the first
+-- POST when that is earlier. ids: the turn_started events posted for it.
 CREATE TABLE IF NOT EXISTS starts (
   id TEXT PRIMARY KEY, turn_key TEXT NOT NULL, accepted INTEGER NOT NULL, run_id TEXT, profile TEXT,
   since REAL NOT NULL, ids TEXT NOT NULL);
@@ -971,7 +971,7 @@ class Gate:
 
     def history(self, choice, thread_id, start):
         """The thread's rows of Atoll's event report (every event, in the order the database took it) since
-        shortly before the start was posted. None when the start is not among them: Atoll never recorded
+        shortly before the turn started. None when the start is not among them: Atoll never recorded
         it. Read afresh; Unknown unless the report is whole."""
         since = iso(int((start['since'] - CLOCK_MARGIN) * 1000))
         rows = {}
@@ -1252,7 +1252,10 @@ class Sender:
     def remember_start(self, event, data, choice, run_id, accepted=False):
         """Written before a turn_started is posted, so that a lost answer or a crash still leaves it on
         record; and again when Atoll takes it. The run is remembered: its end is judged by what became of it."""
-        record = self.store.start_of(data['start']) or {'accepted': 0, 'since': self.clock(), 'ids': []}
+        # since: the turn's own start time, when that is earlier. An event from before it can never be equal
+        # in time to our start, so what the start passed can no longer be applied.
+        record = self.store.start_of(data['start']) or \
+            {'accepted': 0, 'since': min(self.clock(), data['at'] / 1000), 'ids': []}
         record['accepted'] = int(accepted or record['accepted'])
         if event['event_id'] not in record['ids']:
             record['ids'].append(event['event_id'])

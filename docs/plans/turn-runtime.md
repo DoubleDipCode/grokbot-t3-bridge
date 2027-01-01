@@ -94,7 +94,7 @@ For a thread that is linked to a task and has no run, a turn event CREATES an At
    - the run of the start is closed (`cancelled`, `succeeded` or `failed`) and made for the thread
      (`GET .../executions/<id>`);
    - Atoll's event report, read after that,
-     `GET .../agent-events/report?since=<first POST of the start - 5 min>&limit=999`, has the turn's start with
+     `GET .../agent-events/report?since=<start of the turn - 5 min>&limit=999`, has the turn's start with
      this `thread_id`. It lists every event of the agent, oldest `received_at` first, with its stored
      `transition`. While `truncated`, read on from the last row's `received_at` (inclusive, repeats dropped by
      `event_id`), at most 10 pages; no progress or more pages = unknown. A whole report without the start:

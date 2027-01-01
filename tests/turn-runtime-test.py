@@ -146,7 +146,8 @@ class Atoll(http.server.ThreadingHTTPServer):
         self.report.append(row)
         last = self.threads.get(thread)
         if last and seq <= last['seq'] and at <= last['occurred_at']:
-            row['transition'] = 'stale'
+            # Equal in both: the thread does not move, but the transition compares only these two and applies.
+            row['transition'] = None if (seq, at) == (last['seq'], last['occurred_at']) else 'stale'
         else:
             self.threads[thread] = {'seq': seq, 'occurred_at': at, 'word': word}
         return row
@@ -1387,6 +1388,26 @@ class RunGate(World):
             sent = [e['kind'] for e in self.step(app, 400)]
             self.assertEqual(sent, ['turn_ended'] if transition == 'flag_only' else [])
             self.assertEqual(self.outbox(app), [])
+
+    def test_an_old_done_with_the_time_and_number_of_our_start_makes_no_run(self):
+        self.marked(run=False)
+        self.run_('R1', offset=-1200)
+        boundary = int((self.clock.now - 1200) * 1000)
+        self.atoll.links['T1'] = 'I1'
+        self.clock.now -= 600
+        old = self.atoll.other_event('T1', at=boundary, seq=boundary * 1000, applied=False)
+        self.clock.now += 600
+        run = self.atoll.register('T1')
+        run['issue_id'] = self.atoll.links['T1'] = 'I1'
+        app = self.app()
+        [start] = self.step(app)
+        ours = next(r for r in self.atoll.report if r['event_id'] == start['event_id'])
+        self.assertEqual((ours['transition'], ours['seq']), ('applied_running', old['seq']))
+        old['transition'] = 'applied_succeeded'               # both are current: the replay still applies
+        run.update(state='succeeded', by_event=True)
+        self.update_run('R1', 'completed')
+        self.assertEqual(self.step(app, 60), [])
+        self.assertEqual((self.outbox(app), self.atoll.created), ([], []))
 
     def test_a_start_that_atoll_did_not_apply_is_no_proof_for_a_closed_run(self):
         for number, transition in enumerate((None, 'stale', 'unchanged')):
