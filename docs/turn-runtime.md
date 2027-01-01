@@ -66,7 +66,7 @@ nothing when it does not know.
 | The turn ends before a run is seen | Nothing at all |
 | Sub-agent with no task link of its own, under a parent (up to 5 levels) with any run | Start and end, with the parent thread id |
 | Sub-agent with its own task link | As a main thread: only with its own run |
-| The run was closed during the turn | One end, only when the run was made for the thread, Atoll's event report has this start, and no event closed a run of the thread. Else nothing |
+| The run was closed during the turn | One end, only when the run was made for the thread, Atoll's event report has this start, Atoll applied it, and no event closed a run of the thread. Else nothing |
 | A start got no answer (network, 5xx, a crash) | Its end only when Atoll's event report has that start |
 | A read fails or is incomplete | Nothing for now; tried again later |
 

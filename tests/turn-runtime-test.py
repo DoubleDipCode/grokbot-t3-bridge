@@ -1388,11 +1388,39 @@ class RunGate(World):
             self.assertEqual(sent, ['turn_ended'] if transition == 'flag_only' else [])
             self.assertEqual(self.outbox(app), [])
 
-    def test_our_own_event_that_atoll_did_not_apply_does_not_hold_the_end(self):
-        app, run = self.reported()
-        self.atoll.report[0]['transition'] = None
-        self.atoll.close_run(run, 'cancelled')
-        self.assertEqual(self.finish(app), ['turn_ended'])
+    def test_a_start_that_atoll_did_not_apply_is_no_proof_for_a_closed_run(self):
+        for number, transition in enumerate((None, 'stale', 'unchanged')):
+            thread = f'T{number}'
+            self.marked(thread, run=False)
+            run = self.atoll.register(thread)
+            app = self.app()
+            self.run_(f'R{number}', thread)
+            [start] = self.step(app, 11)
+            next(r for r in self.atoll.report if r['event_id'] == start['event_id'])['transition'] = transition
+            self.atoll.close_run(run, 'cancelled')
+            self.update_run(f'R{number}', 'completed')
+            sent = [e['kind'] for e in self.step(app, 400)]
+            self.assertEqual(sent, ['turn_ended'] if transition == 'unchanged' else [])
+            self.assertEqual(self.outbox(app), [])
+
+    def test_an_old_done_replayed_after_a_late_start_makes_no_run(self):
+        self.marked(run=False)
+        self.run_('R1', offset=-1200)
+        self.atoll.links['T1'] = 'I1'
+        self.clock.now -= 600
+        old = self.atoll.other_event('T1', applied=False)     # recorded, but its transition call failed
+        self.clock.now += 600
+        run = self.atoll.register('T1')
+        run['issue_id'] = self.atoll.links['T1'] = 'I1'
+        app = self.app()
+        [start] = self.step(app)
+        ours = next(r for r in self.atoll.report if r['event_id'] == start['event_id'])
+        self.assertEqual(ours['transition'], 'stale')
+        old['transition'] = 'applied_succeeded'               # the replay closes the run, outside the report
+        run.update(state='succeeded', by_event=True)
+        self.update_run('R1', 'completed')
+        self.assertEqual(self.step(app, 60), [])
+        self.assertEqual((self.outbox(app), self.atoll.created), ([], []))
 
     def pages(self, limit):
         self.addCleanup(setattr, tr, 'REPORT_LIMIT', tr.REPORT_LIMIT)

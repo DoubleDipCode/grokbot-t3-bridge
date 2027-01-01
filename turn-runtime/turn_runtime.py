@@ -1049,9 +1049,13 @@ class Gate:
         # After a run that an event closed, Atoll opens a new one for the next event.
         if any(row['transition'] in ('applied_succeeded', 'applied_failed') for row in rows):
             return False
-        pending = {row['event_id'] for row in rows if row['transition'] is None}
         turns = self.store.all('SELECT key, n FROM turns WHERE thread_id = ?', thread_id)
-        if pending - {event_id(turn['key'], n) for turn in turns for n in range(1, turn['n'] + 1)}:
+        ours = {event_id(turn['key'], n) for turn in turns for n in range(1, turn['n'] + 1)}
+        # One of our events must have become the thread's current one. Else an event from before the report
+        # can still be current, and its late replay can close the run without a row here.
+        if not any(row['event_id'] in ours and row['transition'] not in (None, 'stale') for row in rows):
+            return False
+        if any(row['event_id'] not in ours and row['transition'] is None for row in rows):
             raise Unknown()                       # Atoll has not applied another sender's event yet
         return True
 

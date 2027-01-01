@@ -99,6 +99,8 @@ For a thread that is linked to a task and has no run, a turn event CREATES an At
      `transition`. While `truncated`, read on from the last row's `received_at` (inclusive, repeats dropped by
      `event_id`), at most 10 pages; no progress or more pages = unknown. A whole report without the start:
      Atoll never recorded it, no end;
+   - one of our rows of the thread has a `transition` that is not null and not `stale`: it became the thread's
+     current event, so a late replay of an older event can no longer close a run. Else no end;
    - no row of the thread has `transition` `applied_succeeded` or `applied_failed`: an event closed a run, and
      Atoll would open a new one. A row of another sender with `transition` null is not applied yet: unknown,
      ask again. Other rows (approval, sweep, waiting, unchanged, refused) do not matter.
