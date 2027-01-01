@@ -1851,6 +1851,7 @@ class Upgrade(Gated):
         self.marked('T1', run=False)
         self.marked('T2', run=False)
         db = sqlite3.connect(self.state / 'state.sqlite', isolation_level=None)
+        db.execute('PRAGMA journal_mode=WAL')                  # as the program leaves it
         db.executescript(OLD_STATE)
         now = self.clock.now
         self.run_('R1', 'T1')
@@ -1872,7 +1873,21 @@ class Upgrade(Gated):
         before = self.status()                                 # `on` asks at once, the service may not be up yet
         self.assertRegex(before, r'open turns:  1\n')
         self.assertRegex(before, r'outbox:      1\n')
-        app = self.app()
+        # The service moves the table between two reads of status: status still sees one state of the file.
+        apps, connect = [], sqlite3.connect
+
+        class Moved(sqlite3.Connection):
+            def execute(db, sql, *args):
+                if 'FROM turns' in sql and not apps:
+                    apps.append(None)
+                    sqlite3.connect = connect
+                    apps[0] = self.app()
+                return super().execute(sql, *args)
+
+        sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=Moved, **kwargs)
+        self.addCleanup(setattr, sqlite3, 'connect', connect)
+        self.assertEqual(self.status(), before)
+        [app] = apps
         self.assertEqual(self.status(), before)
         [queued] = self.step(app)
         self.assertEqual((queued['thread']['id'], queued['status']), ('T2', 'ended'))

@@ -1370,7 +1370,9 @@ def status(paths):
     if database.exists():
         db = sqlite3.connect(f'file:{urllib.parse.quote(str(database.resolve()))}?mode=ro', uri=True, timeout=5)
         try:
-            # Right after an upgrade the service may not have moved the old `starts` table yet.
+            # Right after an upgrade the service may not have moved the old `starts` table yet, or may move it
+            # at this moment: all reads see one state of the file.
+            db.execute('BEGIN')
             old = not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'posted'").fetchone()
             table, column = ('starts', 'id') if old else ('posted', 'start')
             started = f"EXISTS (SELECT 1 FROM {table} WHERE {column} = turns.key || '#' || turns.cycle)"
