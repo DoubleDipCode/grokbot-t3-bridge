@@ -143,7 +143,6 @@ after a new look at the run.
 - Atoll shows such a thread between turns with its own status `ended`, which its thread list names "No status".
 - A run that holds a thread by its routing alone (made first and routed later) gets no events. Runs registered
   with `execution create --register-thread`, by an ask or by an agent event are made for the thread.
-- A subscriber of the MCP event `agent.turn_ended` receives each end of a thread that is linked to a task.
 - A turn of more than 60 minutes with no event is flagged `stalled` in Atoll until it ends. That is
   Atoll's rule. The flag sends nothing and moves no run.
 - A run on another machine (T3 `remote` sub-agents) is not reported.
