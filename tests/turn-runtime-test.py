@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Turn runtime reporter (docs/turn-runtime.md) against a fixture T3 database and a fake Atoll on loopback.
 
-The fake Atoll keeps runs, thread links and events, has the real rules for when an event is stale and when a
-turn event makes a new run, and serves its event report; every test fails when it accepts such an event.
+The fake Atoll keeps runs, thread links and what each thread row keeps of its events, and has the real rules
+of what a turn event does to a run. Every test fails when an event of the service changes a run's state or
+makes a new run.
 
 The poll and the sender are driven step by step with an injected clock; a few tests at the end run the
 real program and the control script (with a fake systemctl and a temporary HOME). Nothing here reads
@@ -113,61 +114,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+# apply_agent_event_transition: the state a turn_ended asks for. Any other word asks for none.
+TARGETS = {'milestone': 'waiting', 'idle': 'waiting', 'waiting': 'waiting', 'needs_input': 'needs_human',
+           'done': 'succeeded', 'failed': 'failed'}
+CLOSED = ('succeeded', 'failed', 'cancelled')
+
+
 class Atoll(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self):
         super().__init__(('127.0.0.1', 0), Handler)
-        self.requests, self.gets, self.created = [], [], []
-        self.runs, self.links, self.report, self.recorded = [], {}, [], set()
-        self.skew = 0                        # seconds that Atoll's clock is ahead of this machine's
-        self.threads = {}                    # what the thread row keeps of its last event that was not stale
+        self.requests, self.gets, self.created, self.changed = [], [], [], []
+        self.runs, self.links, self.threads, self.recorded = [], {}, {}, set()
         self.clock = time.time
         self.respond = self.accept
         self.override = lambda _key, _path: 'default'
         threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
 
-    def register(self, thread, *owners, routing=True, external=True, linked=True):
+    def register(self, thread, *owners, state='running', routing=True, external=True, linked=True):
         """A run for a thread. external=False: it holds the thread by its routing only."""
-        run = {'id': str(uuid.uuid4()), 'owners': owners or ('grokky',), 'state': 'running',
+        run = {'id': str(uuid.uuid4()), 'owners': owners or ('grokky',), 'state': state,
                'routing': {'harness': 't3', 'thread_id': thread} if routing else None,
                'harness_kind': 't3' if external else None, 'external_run_id': thread if external else None,
-               'issue_id': str(uuid.uuid4()), 'by_event': False}
+               'by_event': False}
         self.runs.append(run)
         if linked:
-            self.links[thread] = run['issue_id']
+            self.links.setdefault(thread, str(uuid.uuid4()))
         return run
 
-    def store_event(self, thread, event_id, at, seq, word, kind):
-        """record_agent_event: an event is stale only when neither its seq nor its time is newer. Every
-        event is stored; only one that is not stale moves the thread."""
-        row = {'event_id': event_id, 'thread_id': thread, 'kind': kind, 'status_word': word, 'occurred_at': at,
-               'received_at': tr.iso(int((self.clock() + self.skew) * 1000)), 'transition': None, 'seq': seq}
-        self.report.append(row)
+    def store_event(self, thread, at, seq, word):
+        """record_agent_event: stale only when neither seq nor time is newer. What is not stale moves the
+        thread row."""
         last = self.threads.get(thread)
-        if last and seq <= last['seq'] and at <= last['occurred_at']:
-            # Equal in both: the thread does not move, but the transition compares only these two and applies.
-            row['transition'] = None if (seq, at) == (last['seq'], last['occurred_at']) else 'stale'
-        else:
+        if not (last and seq <= last['seq'] and at <= last['occurred_at']):
             self.threads[thread] = {'seq': seq, 'occurred_at': at, 'word': word}
-        return row
 
-    def other_event(self, thread, word='done', at=None, seq=None, kind='turn_ended', applied=True):
-        """An event of another sender (a hook). By default now: after all that the thread has. at (ms)
-        and seq (us) let it be older in time and yet later in number, as a slow hook can be."""
+    def other_event(self, thread, word='done'):
+        """An event of another sender (a hook), after all that the thread has."""
         last = self.threads.get(thread)
-        if at is None:
-            at = max(int(self.clock() * 1000), last['seq'] // 1000 + 1 if last else 0)
-        row = self.store_event(thread, str(uuid.uuid4()), tr.iso(at), at * 1000 if seq is None else seq, word, kind)
-        if applied and row['transition'] is None:
-            done = {'done': 'applied_succeeded', 'failed': 'applied_failed'}.get(word, 'applied_waiting')
-            row['transition'] = 'flag_only' if kind == 'approval' else done
-        return row
-
-    def newest(self, thread):
-        """By time, as the thread list shows it: not always the event that was applied last."""
-        return max((r for r in self.report if r['thread_id'] == thread),
-                   key=lambda r: (r['occurred_at'], r['seq']), default=None)
+        now = max(int(self.clock() * 1000), last['seq'] // 1000 + 1 if last else 0)
+        self.store_event(thread, tr.iso(now), now * 1000, word)
 
     def close_run(self, run, state='succeeded', by_event=False):
         """Closed by the agent, or by another sender's event (`done`, `failed`)."""
@@ -176,36 +163,45 @@ class Atoll(http.server.ThreadingHTTPServer):
             self.other_event(run['routing']['thread_id'] if run['routing'] else run['external_run_id'],
                              'failed' if state == 'failed' else 'done')
 
-    @staticmethod
-    def active(run):
-        return run['state'] not in tr.CLOSED_STATES
-
     def record(self, body):
         """What the database does with a turn event: apply_agent_event_transition, then
-        find_or_create_execution_for_thread. self.created holds each event that made a new run."""
+        find_or_create_execution_for_thread. Returns the result; state changes and new runs are noted."""
         thread = body['thread']['id']
         if body['event_id'] in self.recorded:
-            return                               # a repeat moves nothing
+            return 'duplicate'                   # a repeat moves nothing
         self.recorded.add(body['event_id'])
-        word = 'running' if body['kind'] == 'turn_started' else body['status'].split()[0]
-        row = self.store_event(thread, body['event_id'], body['occurred_at'], body['seq'], word, body['kind'])
-        if thread not in self.links:
-            row['transition'] = 'unlinked'
+        start = body['kind'] == 'turn_started'
+        word = 'running' if start else body['status'].split()[0]
+        self.store_event(thread, body['occurred_at'], body['seq'], word)
         last = self.threads[thread]
-        if row['transition'] or (last['seq'], last['occurred_at']) != (body['seq'], body['occurred_at']):
-            return                               # unlinked, or not the thread's current event: no transition
-        row['transition'] = 'applied_running' if word == 'running' else 'applied_waiting'
+        if thread not in self.links:
+            return 'unlinked'
+        if (last['seq'], last['occurred_at']) != (body['seq'], body['occurred_at']):
+            return 'stale'
+        target = 'running' if start else TARGETS.get(word)
+        if target is None:
+            return 'no_mapping'                  # decided before any run is read
         bound = [r for r in self.runs if r['routing'] and r['routing']['thread_id'] == thread]
-        if any(map(self.active, bound)):
-            return                               # the run that holds the thread moves
+        active = [r for r in bound if r['state'] not in CLOSED]
+        if active:
+            run = active[-1]
+            if run['state'] == 'needs_human':
+                return 'awaiting_human'
+            if run['state'] == target:
+                return 'unchanged'
+            self.changed.append((body['kind'], run['state'], target))
+            run['state'] = target
+            return f'applied_{target}'
         own = [r for r in self.runs if r['harness_kind'] == 't3' and r['external_run_id'] == thread]
         known = [r for r in self.runs if r in bound or r in own]
         previous = known[-1] if known else None  # the newest by creation
+        if previous and previous['state'] == target:
+            return 'unchanged'
         reopened = previous and previous['state'] in ('succeeded', 'failed') and previous['by_event']
         if not previous or reopened or not own:
             self.created.append(body)
-        else:
-            row['transition'] = 'execution_thread_closed'      # the thread's own row, closed: refused
+            return 'created'
+        return 'execution_thread_closed'         # the thread's own row, closed: refused
 
     @staticmethod
     def accept(_key, body):
@@ -214,28 +210,20 @@ class Atoll(http.server.ThreadingHTTPServer):
     def read(self, key, path):
         url = urllib.parse.urlsplit(path)
         query = dict(urllib.parse.parse_qsl(url.query))
-        prefix = f'/api/orgs/{ORG}/'
-        name = url.path.removeprefix(prefix)
+        name = url.path.removeprefix(f'/api/orgs/{ORG}/')
         profile = key.removeprefix('sk_test_')
+        fields = ('id', 'state', 'routing', 'harness_kind', 'external_run_id')
         if name == 'executions':
             if set(query) != {'active', 'limit', 'offset'} or (query['active'], query['limit']) != ('true', '100'):
                 return 400, {}, {'error': 'Invalid agent execution request'}
-            mine = [r for r in self.runs if profile in r['owners'] and self.active(r)]
+            mine = [r for r in self.runs if profile in r['owners'] and r['state'] not in CLOSED]
             page = mine[int(query['offset']):][:100]
-            fields = ('id', 'state', 'routing', 'harness_kind', 'external_run_id')
-            items = [{f: r[f] for f in fields} for r in page]
-            return 200, {}, {'executions': items, 'total': len(mine), 'limit': 100}
+            return 200, {}, {'executions': [{f: r[f] for f in fields} for r in page], 'total': len(mine)}
         if name.startswith('executions/'):
             for run in self.runs:
                 if run['id'] == name.split('/')[1] and profile in run['owners']:
-                    fields = ('id', 'state', 'harness_kind', 'external_run_id', 'issue_id')
                     return 200, {}, {'execution': {f: run[f] for f in fields}}
             return 404, {}, {}
-        if name == 'agent-events/report' and set(query) == {'since', 'limit'}:
-            since, limit = tr.parse_ms(query['since']), int(query['limit'])
-            rows = [{k: v for k, v in r.items() if k != 'seq'} for r in self.report
-                    if tr.parse_ms(r['received_at']) >= since]
-            return 200, {}, {'since': query['since'], 'truncated': len(rows) > limit, 'events': rows[:limit]}
         if name == 'agent-threads' and set(query) == {'thread_id', 'limit'}:
             thread = query['thread_id']
             known = thread in self.links or thread in self.threads
@@ -291,13 +279,14 @@ class World(unittest.TestCase):
         self.addCleanup(lambda: [app.close() for app in self.apps])
 
     def tearDown(self):
-        self.assertEqual(self.atoll.created, [], 'an event would have created a run')
+        self.assertEqual((self.atoll.changed, self.atoll.created), ([], []), 'an event changed or created a run')
         sent, last = set(), {}
         for body in (request['body'] for request in self.atoll.requests):
             if body['event_id'] in sent:
                 continue
             sent.add(body['event_id'])
             thread, order = body['thread']['id'], (body['seq'], body['occurred_at'])
+            self.assertEqual(body.get('status'), 'ended' if body['kind'] == 'turn_ended' else None)
             self.assertEqual(order[1], tr.iso(order[0] // 1000), 'seq and time are one number')
             if thread in last:
                 self.assertTrue(order[0] > last[thread][0] and order[1] > last[thread][1], (last[thread], order))
@@ -343,11 +332,6 @@ class World(unittest.TestCase):
         if bot:
             (folder / '.t3-callback').write_text(bot + '\n')
         return folder
-
-    def status_file(self, folder, text, offset=0, name='.t3-status'):
-        path = folder / name
-        path.write_bytes(text if isinstance(text, bytes) else text.encode())
-        os.utime(path, (self.clock.now + offset, self.clock.now + offset))
 
     # -- T3 ---------------------------------------------------------------------------------------
 
@@ -440,12 +424,12 @@ class Turns(World):
         self.assertEqual(self.atoll.requests[0]['path'], f'/api/orgs/{ORG}/agent-events')
         self.assertEqual(self.atoll.requests[0]['key'], 'sk_test_grokky')
         self.assertEqual(self.step(app, 1), [])
-        self.status_file(folder, 'milestone SECRET-NOTE', 9)
+        (folder / '.t3-status').write_text('done SECRET-NOTE')
         self.clock.now += 10
         self.update_run('R1', 'completed')
         [end] = self.step(app)
         self.assertEqual(set(end), START_KEYS | {'status'})
-        self.assertEqual((end['kind'], end['status']), ('turn_ended', 'milestone'))
+        self.assertEqual((end['kind'], end['status']), ('turn_ended', 'ended'))
         self.assertEqual(end['runtime'], start['runtime'])
         self.assertEqual(end['occurred_at'], self.now())
         self.assertGreater(end['seq'], start['seq'])
@@ -537,7 +521,7 @@ class Turns(World):
         [change] = self.step(app, 1)
         self.assertEqual((change['kind'], change['runtime']['tool']), ('turn_started', 'claude-code'))
 
-    def test_app_owned_sub_agent_has_a_parent_and_never_reads_the_shared_status(self):
+    def test_app_owned_sub_agent_has_a_parent(self):
         folder = self.marked()
         self.thread('C1', folder, parent='T1', relation='subagent')
         app = self.app()
@@ -545,11 +529,9 @@ class Turns(World):
         [start] = self.step(app)
         self.assertEqual(start['thread'], {'id': 'C1', 'parent_id': 'T1'})
         self.assertEqual(set(start), START_KEYS, 'no issue and nothing else')
-        self.status_file(folder, 'milestone', 1)
-        self.clock.now += 2
         self.update_run('R1', 'completed')
-        [end] = self.step(app)
-        self.assertEqual((end['status'], end['thread']), ('idle', start['thread']))
+        [end] = self.step(app, 2)
+        self.assertEqual(end['thread'], start['thread'])
 
     def test_provider_native_sub_agent(self):
         folder = self.marked()
@@ -564,12 +546,11 @@ class Turns(World):
         [start] = self.step(app)
         self.assertEqual(start['thread'], {'id': 'C1', 'parent_id': 'T1'})
         self.assertEqual((start['runtime']['tool'], start['runtime']['model']), ('claude-code', SONNET))
-        self.status_file(folder, 'milestone', 1)
         self.clock.now += 2
         self.t3.execute(f"UPDATE {P}subagents SET status = 'completed', completed_at = ? WHERE subagent_id = 'S1'",
                         (self.now(),))
         [end] = self.step(app)
-        self.assertEqual((end['kind'], end['status'], end['thread']['id']), ('turn_ended', 'idle', 'C1'))
+        self.assertEqual((end['kind'], end['thread']['id']), ('turn_ended', 'C1'))
         self.assertEqual(self.step(app, 1), [])
 
     def test_a_turn_that_ended_before_it_was_seen_sends_nothing(self):
@@ -591,20 +572,18 @@ class Turns(World):
         self.assertEqual((end['kind'], start['kind']), ('turn_ended', 'turn_started'))
         self.assertLess(end['seq'], start['seq'])
 
-    def test_terminal_states_are_idle(self):
-        folder = self.marked()
+    def test_every_way_a_turn_stops_ends_it(self):
+        self.marked()
         app = self.app()
         for number, how in enumerate(['interrupted', 'failed', 'cancelled', 'rolled_back', 'deleted']):
             self.run_(f'R{number}')
             self.step(app, 61)
-            self.status_file(folder, 'milestone', 1)
-            self.clock.now += 2
             if how == 'deleted':
                 self.t3.execute(f'DELETE FROM {P}runs WHERE run_id = ?', (f'R{number}',))
             else:
                 self.update_run(f'R{number}', how)
-            [end] = self.step(app)
-            self.assertEqual((how, end['kind'], end['status']), (how, 'turn_ended', 'idle'))
+            [end] = self.step(app, 2)
+            self.assertEqual((how, end['kind']), (how, 'turn_ended'))
 
     def test_run_that_never_executed_is_not_reported(self):
         self.marked()
@@ -616,64 +595,37 @@ class Turns(World):
         self.assertEqual(app.store.one("SELECT phase FROM turns")['phase'], 'done')
 
 
-class Statuses(World):
-    SAFE = {'waiting', 'milestone', 'idle'}
+OPENED = []          # every file the process opens while a test asks for it (an audit hook stays for good)
+sys.addaudithook(lambda event, args: OPENED.append(str(args[0])) if event == 'open' and OPENED else None)
 
-    def end_with(self, app, folder, number, text, offset=1, name='.t3-status'):
-        self.run_(f'R{number}')
-        self.step(app, 61)
-        for old in ('.t3-status', '.atoll-status'):
-            (folder / old).unlink(missing_ok=True)
-        if text is not None:
-            self.status_file(folder, text, offset, name)
-        self.clock.now += 2
-        self.update_run(f'R{number}', 'completed')
-        [end] = self.step(app)
-        return end['status']
 
-    def test_every_word_and_hostile_files_give_only_the_three_safe_words(self):
+class EndWord(World):
+    def test_no_status_file_is_read_and_every_end_says_ended(self):
         folder = self.marked()
         app = self.app()
-        cases = [('milestone', 'milestone'), ('idle', 'idle'), ('waiting', 'waiting'), ('done', 'waiting'),
-                 ('failed', 'waiting'), ('needs_input', 'waiting'), ('needs_input atoll-ask https://x/1', 'waiting'),
-                 ('done SECRET-NOTE', 'waiting'), ('milestone\nfailed', 'milestone'), ('idle done failed', 'idle'),
-                 ('DONE', 'idle'), ('done;', 'idle'), ('done\x00', 'idle'), ('', 'idle'), ('   \n', 'idle'),
-                 ('blocked SECRET-NOTE', 'idle'), (b'\xff\xfe done', 'idle'), (' ' * 70 + 'milestone', 'idle'),
-                 ('x' * 5000, 'idle')]
-        for number, (text, expected) in enumerate(cases):
-            got = self.end_with(app, folder, number, text)
-            self.assertEqual((text, got), (text, expected))
-            self.assertIn(got, self.SAFE)
-        self.assertNotIn('SECRET-NOTE', json.dumps([r['body'] for r in self.atoll.requests]))
+        for number, text in enumerate(('done SECRET-NOTE', 'failed', 'needs_input?', 'milestone')):
+            self.run_(f'R{number}')
+            self.step(app, 16)
+            (folder / '.t3-status').write_text(text)
+            (folder / '.atoll-status').write_text(text)
+            self.update_run(f'R{number}', 'completed')
+            OPENED.append('from here')
+            try:
+                [end] = self.step(app, 2)
+            finally:
+                seen = OPENED[:]
+                OPENED.clear()
+            self.assertEqual(end['status'], 'ended')
+            self.assertTrue(any(name.endswith('atoll.json') for name in seen), 'the hook sees opens')
+            self.assertEqual([name for name in seen if name.endswith('-status')], [])
+        for name in ('.t3-status', '.atoll-status'):
+            self.assertNotIn(name, PROGRAM.read_text())
 
-    def test_only_a_file_written_during_the_run_counts(self):
-        folder = self.marked()
-        app = self.app()
-        self.assertEqual(self.end_with(app, folder, 1, 'milestone', offset=-3600), 'idle')
-        self.assertEqual(self.end_with(app, folder, 2, 'milestone', offset=60), 'idle')
-        self.assertEqual(self.end_with(app, folder, 3, 'milestone', offset=1, name='.atoll-status'), 'milestone')
-        self.assertEqual(self.end_with(app, folder, 4, None), 'idle')
-
-    def test_no_own_worktree_is_idle(self):
-        root = self.worktree('root', 'grokky')
-        self.t3.execute("INSERT INTO projection_projects VALUES ('p1', 'x', ?, '[]', 'x', 'x', NULL)", (str(root),))
-        self.thread('T1')
-        self.atoll.register('T1', 'grokky')
-        app = self.app()
-        self.run_('R1')
-        self.step(app)
-        self.status_file(root, 'milestone', 1)
-        self.clock.now += 2
-        self.update_run('R1', 'completed')
-        self.assertEqual(self.step(app)[0]['status'], 'idle')
-
-    def test_the_body_builder_refuses_any_other_status(self):
+    def test_the_body_builder_has_one_word_for_an_end(self):
         data = {'kind': 'turn_ended', 'thread_id': 'T1', 'parent_id': None, 'at': 0, 'tool': None, 'model': None,
                 'turn_id': 'x'}
-        for status in ('done', 'done Reported done.', 'failed', 'needs_input', 'milestone now', 'running', '', None):
-            self.assertEqual(tr.build_body('e', dict(data, status=status), 'a', True)['status'], 'idle')
-        for status in sorted(self.SAFE):
-            self.assertEqual(tr.build_body('e', dict(data, status=status), 'a', True)['status'], status)
+        for status in ('done', 'done Reported done.', 'failed', 'needs_input', 'waiting', 'idle', '', None):
+            self.assertEqual(tr.build_body('e', dict(data, status=status), 'a', True)['status'], 'ended')
         started = dict(data, kind='turn_started', status='done')
         self.assertNotIn('status', tr.build_body('e', started, 'a', True))
 
@@ -958,18 +910,21 @@ class Delivery(World):
         self.clock.now += tr.ACCEPTED_TTL
         app.tracker.maintain()
         self.assertEqual(self.outbox(app), [])
-        self.assertEqual(app.store.all('SELECT * FROM turns') + app.store.all('SELECT * FROM starts'), [])
+        self.assertEqual(app.store.all('SELECT * FROM turns') + app.store.all('SELECT * FROM posted'), [])
 
     def no_posts(self, app, profile):
         for _ in range(tr.RATE):
             app.store.count(profile, 'post', self.clock.now)
+
+    def commit_and_hang_up(self, _key, body):
+        self.atoll.record(body)
 
     def outage_after_a_lost_start(self, close):
         """The start is committed and its answer lost, then 25 hours without Atoll while the turn ends."""
         self.marked(run=False)
         run = self.atoll.register('T1')
         app = self.app()
-        self.atoll.respond = lambda _key, body: self.atoll.record(body)      # commits, then hangs up
+        self.atoll.respond = self.commit_and_hang_up
         self.run_('R1')
         self.assertEqual(len(self.step(app)), 1)
         self.atoll.respond = self.atoll.override = answer(503)
@@ -1115,7 +1070,7 @@ class Lifecycle(World):
         self.step(app, 16)
         self.assertTrue(self.atoll.gets)
         self.assertIn(f'kind=turn_started', self.log())
-        self.assertIn(f'model={OPUS} status=- result=would-send', self.log())
+        self.assertIn(f'model={OPUS} result=would-send', self.log())
         self.assertEqual(self.log().count('result=skip no-run'), 1, 'once, not at every look')
         self.atoll.override = answer(500)
         self.step(app, 16)
@@ -1146,7 +1101,7 @@ class Lifecycle(World):
         self.clock.now += 5
         self.assertEqual(app.close_open(limit=5), (2, 0))
         ends = [r['body'] for r in self.atoll.requests[2:]]
-        self.assertEqual([(e['kind'], e['status']) for e in ends], [('turn_ended', 'idle')] * 2)
+        self.assertEqual([e['kind'] for e in ends], ['turn_ended'] * 2)
         self.update_run('R2', 'completed')
         app = self.restart(app)
         [again] = self.step(app, 1)
@@ -1187,7 +1142,7 @@ class Lifecycle(World):
         self.run_('R1')
         self.step(app)
         self.atoll.respond = answer(503, {'error': 'SECRET-PROMPT'})
-        self.status_file(folder, 'needs_input SECRET-NOTE', 1)
+        (folder / '.t3-status').write_text('needs_input SECRET-NOTE')
         self.clock.now += 2
         self.update_run('R1', 'completed')
         self.step(app)
@@ -1201,29 +1156,96 @@ class Lifecycle(World):
             self.assertEqual((self.state / name).stat().st_mode & 0o777, 0o600, name)
 
 
-class RunGate(World):
-    """Never create a run: send only while Atoll has one, or is certain to refuse."""
+class Gated(World):
+    def reported(self, thread='T1', **shape):
+        """A marked thread with a running run and a reported start. Returns (app, run)."""
+        self.marked(thread, run=False)
+        run = self.atoll.register(thread, **shape)
+        app = self.app()
+        self.run_('R1', thread)
+        self.assertEqual(len(self.step(app)), 1)
+        return app, run
 
-    def test_the_fake_server_has_the_creation_rule(self):
-        def turn(thread):
+    def held(self, state='waiting', **shape):
+        """A turn of T1 whose run is not running. Returns (app, run)."""
+        self.marked(run=False)
+        run = self.atoll.register('T1', state=state, **shape)
+        app = self.app()
+        self.run_('R1')
+        self.assertEqual(self.step(app), [])
+        return app, run
+
+    def finish(self, app, run_id='R1'):
+        self.update_run(run_id, 'completed')
+        return [e['kind'] for e in self.step(app, 20)]
+
+    def child(self, parent='T1', thread='C1'):
+        self.thread(thread, self.root / 'worktrees' / 'T1', parent=parent, relation='subagent')
+
+    def lists(self):
+        return sum('executions?' in g['path'] for g in self.atoll.gets)
+
+
+class Starts(Gated):
+    """A start goes only while the thread's own run is running."""
+
+    def test_the_fake_server_has_the_rules(self):
+        def send(thread, kind='turn_ended', word='ended'):
             self.clock.now += 1
             now = int(self.clock.now * 1000)
-            self.atoll.record({'event_id': str(uuid.uuid4()), 'occurred_at': tr.iso(now), 'seq': now * 1000,
-                               'kind': 'turn_ended', 'status': 'idle', 'thread': {'id': thread}})
-            created, self.atoll.created = len(self.atoll.created), []
-            return bool(created)
+            body = {'event_id': str(uuid.uuid4()), 'kind': kind, 'occurred_at': tr.iso(now), 'seq': now * 1000,
+                    'thread': {'id': thread}}
+            if kind == 'turn_ended':
+                body['status'] = word
+            return self.atoll.record(body)
 
+        for state in ('assigned', 'running', 'waiting', 'needs_human', 'succeeded'):
+            self.atoll.register(state, state=state)
+            self.assertEqual(send(state), 'no_mapping', 'ended touches no run, whatever its state')
+        self.assertEqual(send('running', 'turn_started'), 'unchanged')
+        self.assertEqual(send('needs_human', 'turn_started'), 'awaiting_human')
+        self.assertEqual(send('assigned', 'turn_started'), 'applied_running')
+        self.assertEqual(send('waiting', 'turn_started'), 'applied_running')
+        self.assertEqual(send('running', word='idle'), 'applied_waiting')
+        self.assertEqual(send('succeeded', 'turn_started'), 'execution_thread_closed')
         self.atoll.close_run(self.atoll.register('A'), by_event=True)
-        self.assertTrue(turn('A'), 'a run that an event closed does not end the thread')
-        self.atoll.close_run(self.atoll.register('B'), 'cancelled')
-        self.assertFalse(turn('B'), 'the row of the thread is closed: refused')
-        self.atoll.close_run(self.atoll.register('C', external=False), 'cancelled')
-        self.assertTrue(turn('C'), 'routing alone is forgotten')
-        self.atoll.close_run(self.atoll.register('D'), 'cancelled')
-        self.atoll.close_run(self.atoll.register('D', external=False), by_event=True)
-        self.assertTrue(turn('D'), 'the newest run decides')
-        self.atoll.close_run(self.atoll.register('E', linked=False), by_event=True)
-        self.assertFalse(turn('E'), 'an unlinked thread')
+        self.assertEqual(send('A', 'turn_started'), 'created')
+        self.atoll.close_run(self.atoll.register('B', external=False), 'cancelled')
+        self.assertEqual(send('B', 'turn_started'), 'created', 'routing alone is forgotten')
+        self.assertEqual(send('unlinked', 'turn_started'), 'unlinked')
+        self.assertEqual((len(self.atoll.changed), len(self.atoll.created)), (3, 2))
+        self.atoll.changed.clear()
+        self.atoll.created.clear()
+
+    def test_only_a_running_run_gets_a_start(self):
+        app = self.app()
+        for number, state in enumerate(('assigned', 'running', 'waiting', 'needs_human', 'succeeded', 'cancelled')):
+            thread = f'T{number}'
+            self.marked(thread, run=False)
+            self.atoll.register(thread, state=state)
+            self.run_(f'R{number}', thread)
+            sent = [e['kind'] for e in self.step(app, 61)]
+            self.assertEqual((state, sent), (state, ['turn_started'] if state == 'running' else []))
+            self.update_run(f'R{number}', 'completed')
+            self.step(app, 2)
+        for state in ('assigned', 'waiting', 'needs_human'):
+            self.assertIn(f'result=hold run-{state}', self.log())
+        self.assertIn('result=skip no-run', self.log())
+
+    def test_held_until_the_agent_sets_the_run_to_running(self):
+        started = self.now()
+        app, run = self.held('assigned')
+        for _ in range(4):
+            self.assertEqual(self.step(app, 16), [])
+        self.assertEqual(self.log().count('result=hold run-assigned'), 1, 'once for each change')
+        run['state'] = 'waiting'
+        self.assertEqual(self.step(app, 16), [])
+        self.assertIn('result=hold run-waiting', self.log())
+        run['state'] = 'running'
+        [start] = self.step(app, 16)
+        self.assertEqual((start['kind'], start['occurred_at']), ('turn_started', started))
+        self.assertEqual(start['runtime']['turn_id'], str(uuid.uuid5(tr.NAMESPACE, 'R1')))
+        self.assertEqual(self.finish(app), ['turn_ended'])
 
     def test_no_run_means_no_event_and_a_look_every_15_seconds(self):
         self.marked(run=False)
@@ -1232,12 +1254,12 @@ class RunGate(World):
         looks = []
         for advance in (0, 5, 5, 5, 14, 1):
             self.assertEqual(self.step(app, advance), [])
-            looks.append(len(self.atoll.gets))
+            looks.append(self.lists())
         self.assertEqual(looks, [1, 1, 1, 2, 2, 3])
-        self.update_run('R1', 'completed')
+        self.assertEqual(self.finish(app), [])
         self.assertEqual(self.step(app, 60), [])
-        self.assertEqual((self.atoll.requests, self.outbox(app), len(self.atoll.gets)), ([], [], 3),
-                         'no open turn, no read')
+        self.assertEqual((self.atoll.requests, self.outbox(app), self.lists()), ([], [], 4),
+                         'one more look at the end, none without an open turn')
 
     def test_a_run_registered_in_the_middle_of_a_turn(self):
         self.marked(run=False)
@@ -1249,470 +1271,63 @@ class RunGate(World):
         self.step(app, 7)
         self.atoll.register('T1')
         [start] = self.step(app, 30)
-        self.assertEqual((start['kind'], start['occurred_at'], start['runtime']['model']),
-                         ('turn_started', started, SONNET))
-        self.assertEqual(start['runtime']['turn_id'], str(uuid.uuid5(tr.NAMESPACE, 'R1')))
+        self.assertEqual((start['occurred_at'], start['runtime']['model']), (started, SONNET))
 
-    def test_a_turn_that_ends_before_its_run_is_seen_sends_nothing(self):
-        self.marked(run=False)
-        app = self.app()
-        self.run_('R1')
-        self.step(app)
-        self.atoll.register('T1')
-        self.update_run('R1', 'completed')
-        self.assertEqual(self.step(app, 30), [])
-
-    def closed_run(self, state, by_event=False, respond=None, **shape):
-        """A reported turn whose run is closed before it ends. Returns what is posted at its end."""
-        self.marked(run=False)
-        run = self.atoll.register('T1', **shape)
-        app = self.app()
-        self.run_('R1')
-        self.assertEqual(len(self.step(app)), 1)
-        self.atoll.close_run(run, state, by_event)
-        if respond:
-            self.atoll.respond = respond
-        self.update_run('R1', 'completed')
-        sent = self.step(app, 20)
-        self.assertEqual(self.step(app, 1000), [], 'no retry')
-        self.assertEqual(self.outbox(app), [])
-        return app, sent
-
-    def test_closed_by_the_agent_one_end_for_202(self):
-        _, sent = self.closed_run('succeeded')
-        self.assertEqual([e['kind'] for e in sent], ['turn_ended'])
-
-    def test_closed_by_the_agent_one_end_for_409(self):
-        refusal = answer(409, {'error': 'The execution of this thread is finished', 'code': 'EXECUTION_THREAD_CLOSED'})
-        app, sent = self.closed_run('failed', respond=refusal)
-        self.assertEqual(len(sent), 1)
-        self.assertIsNone(app.store.meta('last_error'))
-
-    def test_cancelled_run_gets_its_end(self):
-        self.assertEqual(len(self.closed_run('cancelled')[1]), 1)
-
-    def test_a_run_closed_by_another_senders_event_gets_no_end(self):
-        self.assertEqual(self.closed_run('succeeded', by_event=True)[1], [], 'Atoll would open a new run')
-
-    def reported(self, thread='T1', **shape):
-        """A marked thread with a run and a reported start. Returns (app, run)."""
-        self.marked(thread, run=False)
-        run = self.atoll.register(thread, **shape)
-        app = self.app()
-        self.run_('R1', thread)
-        self.assertEqual(len(self.step(app)), 1)
-        return app, run
-
-    def finish(self, app):
-        self.update_run('R1', 'completed')
-        return [e['kind'] for e in self.step(app, 20)]
-
-    def test_any_newer_event_of_another_sender_withholds_the_end(self):
+    def test_the_run_is_read_by_itself_just_before_the_start(self):
+        order = []
+        self.atoll.override = lambda _key, path: order.append(path.split(f'{ORG}/')[1].split('?')[0]) or 'default'
         app, run = self.reported()
-        self.atoll.close_run(run, 'cancelled')
-        self.clock.now += 1
-        self.atoll.other_event('T1')
-        self.assertEqual(self.finish(app), [])
-        self.assertEqual(self.outbox(app), [])
+        self.assertEqual(order, ['executions', f"executions/{run['id']}", f"executions/{run['id']}"])
 
-    def test_older_cancelled_run_and_a_newer_one_closed_by_an_event(self):
-        app, old = self.reported()
-        self.atoll.close_run(old, 'cancelled')
-        newer = self.atoll.register('T1', external=False)
-        self.clock.now += 1
-        self.atoll.close_run(newer, by_event=True)
-        self.assertEqual(self.finish(app), [])
+    def test_a_list_that_still_says_running_does_not_post(self):
+        self.marked(run=False)
+        run = self.atoll.register('T1')
+        self.marked('T2')
+        app = self.app()
+        self.run_('R2', 'T2')
+        self.step(app)                                        # the list is now known for 10 s
+        run['state'] = 'waiting'
+        self.run_('R1')
+        self.assertEqual(self.step(app, 5), [])
+        self.assertIn('result=hold run-waiting', self.log())
 
-    def test_the_task_timeline_is_not_read_at_all(self):
-        app, run = self.reported()
-        self.atoll.close_run(run, by_event=True)
-        timeline = [{'events': [{'execution_id': 'unrelated', 'transition_result': 'unchanged'}] * 4}] * 50
-        asked = []
+    def test_a_run_read_older_than_two_seconds_is_not_posted_on(self):
+        self.marked()
+        app = self.app()
+        slow = [True]
 
         def override(_key, path):
-            if 'issue=' in path:
-                asked.append(path)
-                return 200, {}, {'threads': timeline}
+            if 'executions/' in path and slow[0]:
+                self.clock.now += 2.5
             return 'default'
 
         self.atoll.override = override
-        self.assertEqual((self.finish(app), asked), ([], []))
-
-    def reads_of_the_report(self):
-        return sum('agent-events/report' in g['path'] for g in self.atoll.gets)
-
-    def test_a_slow_done_and_a_slow_approval_cannot_hide_that_an_event_closed_the_run(self):
-        app, run = self.reported()
-        start, now = self.atoll.report[0]['event_id'], int(self.clock.now * 1000)
-        run.update(state='succeeded', by_event=True)
-        self.atoll.other_event('T1', 'done', at=now - 1000, seq=(now + 5000) * 1000)
-        self.atoll.other_event('T1', 'waiting', at=now - 500, seq=(now + 6000) * 1000, kind='approval')
-        # What fooled the thread row: our start is still the newest in time, the last word is harmless.
-        self.assertEqual((self.atoll.newest('T1')['event_id'], self.atoll.threads['T1']['word']), (start, 'waiting'))
-        self.update_run('R1', 'completed')
-        self.assertEqual(self.step(app, 60), [])
-        self.assertEqual(self.outbox(app), [])
-
-    def test_events_that_close_nothing_do_not_withhold_the_end(self):
-        app, run = self.reported()
-        self.clock.now += 1
-        self.atoll.other_event('T1', 'needs_input', kind='approval')
-        self.atoll.other_event('T1', 'waiting')
-        self.atoll.other_event('OTHER', 'done')                 # another thread's
-        self.atoll.close_run(run, 'cancelled')
-        self.assertEqual(self.finish(app), ['turn_ended'])
-        self.assertEqual(self.step(app, 1000), [])
-
-    def test_a_done_after_our_start_withholds_the_end(self):
-        app, run = self.reported()
-        self.clock.now += 1
-        run.update(state='succeeded', by_event=True)
-        self.atoll.other_event('T1')
-        self.assertEqual(self.finish(app), [])
-        self.assertEqual(self.outbox(app), [])
-
-    def test_an_event_that_atoll_has_not_applied_holds_the_end_until_it_is(self):
-        for number, transition in enumerate(('flag_only', 'applied_succeeded')):
-            thread = f'T{number}'
-            self.marked(thread, run=False)
-            run = self.atoll.register(thread)
-            app = self.app()
-            self.run_(f'R{number}', thread)
-            self.step(app, 11)
-            row = self.atoll.other_event(thread, applied=False)
-            self.atoll.close_run(run, 'cancelled')
-            self.update_run(f'R{number}', 'completed')
-            self.assertEqual(self.step(app, 20), [])
-            self.assertEqual(len(self.outbox(app)), 1, 'held')
-            row['transition'] = transition
-            sent = [e['kind'] for e in self.step(app, 400)]
-            self.assertEqual(sent, ['turn_ended'] if transition == 'flag_only' else [])
-            self.assertEqual(self.outbox(app), [])
-
-    def test_an_old_done_with_the_time_and_number_of_our_start_makes_no_run(self):
-        self.marked(run=False)
-        self.run_('R1', offset=-1200)
-        boundary = int((self.clock.now - 1200) * 1000)
-        self.atoll.links['T1'] = 'I1'
-        self.clock.now -= 600
-        old = self.atoll.other_event('T1', at=boundary, seq=boundary * 1000, applied=False)
-        self.clock.now += 600
-        run = self.atoll.register('T1')
-        run['issue_id'] = self.atoll.links['T1'] = 'I1'
-        app = self.app()
-        [start] = self.step(app)
-        ours = next(r for r in self.atoll.report if r['event_id'] == start['event_id'])
-        self.assertEqual((ours['transition'], ours['seq']), ('applied_running', old['seq']))
-        old['transition'] = 'applied_succeeded'               # both are current: the replay still applies
-        run.update(state='succeeded', by_event=True)
-        self.update_run('R1', 'completed')
-        self.assertEqual(self.step(app, 60), [])
-        self.assertEqual((self.outbox(app), self.atoll.created), ([], []))
-
-    def test_a_start_that_atoll_did_not_apply_is_no_proof_for_a_closed_run(self):
-        for number, transition in enumerate((None, 'stale', 'unchanged')):
-            thread = f'T{number}'
-            self.marked(thread, run=False)
-            run = self.atoll.register(thread)
-            app = self.app()
-            self.run_(f'R{number}', thread)
-            [start] = self.step(app, 11)
-            next(r for r in self.atoll.report if r['event_id'] == start['event_id'])['transition'] = transition
-            self.atoll.close_run(run, 'cancelled')
-            self.update_run(f'R{number}', 'completed')
-            sent = [e['kind'] for e in self.step(app, 400)]
-            self.assertEqual(sent, ['turn_ended'] if transition == 'unchanged' else [])
-            self.assertEqual(self.outbox(app), [])
-
-    def test_an_old_done_replayed_after_a_late_start_makes_no_run(self):
-        self.marked(run=False)
-        self.run_('R1', offset=-1200)
-        self.atoll.links['T1'] = 'I1'
-        self.clock.now -= 600
-        old = self.atoll.other_event('T1', applied=False)     # recorded, but its transition call failed
-        self.clock.now += 600
-        run = self.atoll.register('T1')
-        run['issue_id'] = self.atoll.links['T1'] = 'I1'
-        app = self.app()
-        [start] = self.step(app)
-        ours = next(r for r in self.atoll.report if r['event_id'] == start['event_id'])
-        self.assertEqual(ours['transition'], 'stale')
-        old['transition'] = 'applied_succeeded'               # the replay closes the run, outside the report
-        run.update(state='succeeded', by_event=True)
-        self.update_run('R1', 'completed')
-        self.assertEqual(self.step(app, 60), [])
-        self.assertEqual((self.outbox(app), self.atoll.created), ([], []))
-
-    def pages(self, limit):
-        self.addCleanup(setattr, tr, 'REPORT_LIMIT', tr.REPORT_LIMIT)
-        tr.REPORT_LIMIT = limit
-
-    def paged(self, others, last=None):
-        """A closed run with that many foreign events after our start. Returns (app, what is sent)."""
-        app, run = self.reported()
-        for _ in range(others):
-            self.clock.now += 1
-            self.atoll.other_event('T1', 'needs_input', kind='approval')
-        if last:
-            self.clock.now += 1
-            self.atoll.other_event('T1', last)
-        self.atoll.close_run(run, 'cancelled')
-        return app, self.finish(app)
-
-    def test_a_report_of_several_pages_is_read_to_its_end(self):
-        self.pages(3)
-        self.assertEqual(self.paged(6)[1], ['turn_ended'])
-        self.assertEqual(self.reads_of_the_report(), 3)
-
-    def test_a_done_on_a_later_page_withholds_the_end(self):
-        self.pages(3)
-        self.assertEqual(self.paged(6, last='done')[1], [])
-
-    def test_more_than_ten_pages_are_unknown(self):
-        self.pages(2)
-        app, sent = self.paged(15)
-        self.assertEqual((sent, len(self.outbox(app)), self.reads_of_the_report()), ([], 1, 10))
-
-    def test_pages_that_do_not_move_on_are_unknown(self):
-        self.pages(1)                                         # the row read last comes again, alone
-        app, sent = self.paged(3)
-        self.assertEqual((sent, len(self.outbox(app)), self.reads_of_the_report()), ([], 1, 2))
-
-    def test_a_start_that_a_whole_report_does_not_have_gets_no_end(self):
-        app, run = self.reported()
-        del self.atoll.report[0]
-        self.atoll.close_run(run, 'cancelled')
-        self.assertEqual(self.finish(app), [])
-        self.assertEqual(self.outbox(app), [])
-
-    def test_a_clock_a_few_minutes_off_still_finds_the_start(self):
-        for number, (skew, expected) in enumerate(((-240, ['turn_ended']), (240, ['turn_ended']), (-600, []))):
-            thread, self.atoll.skew = f'T{number}', skew       # -600: this machine is 10 minutes ahead
-            self.marked(thread, run=False)
-            run = self.atoll.register(thread)
-            app = self.app()
-            self.run_(f'R{number}', thread)
-            self.step(app, 11)
-            self.atoll.close_run(run, 'cancelled')
-            self.update_run(f'R{number}', 'completed')
-            self.assertEqual((skew, [e['kind'] for e in self.step(app, 20)]), (skew, expected))
-
-    def test_a_failed_or_odd_report_sends_nothing(self):
-        app, run = self.reported()
-        self.atoll.close_run(run, 'cancelled')
-        row = {k: v for k, v in self.atoll.report[0].items() if k != 'seq'}
-        whole = {'truncated': False, 'events': [row]}
-        bad = [answer(500), answer(403), answer(404), answer(200, b'{"events": ['), answer(200, {'events': [row]}),
-               answer(200, dict(whole, truncated='no')), answer(200, dict(whole, events='x')), lambda *_: None]
-        for name in row:
-            if name in ('event_id', 'thread_id', 'received_at', 'transition'):
-                missing = {k: v for k, v in row.items() if k != name}
-                bad += [answer(200, dict(whole, events=[missing])),
-                        answer(200, dict(whole, events=[dict(row, **{name: 7})]))]
-        self.update_run('R1', 'completed')
-        for number, response in enumerate(bad):
-            self.atoll.override = lambda key, path, response=response: (
-                response(key, path) if 'report' in path else 'default')
-            self.assertEqual((number, self.step(app, 400)), (number, []))
-            self.assertEqual(len(self.outbox(app)), 1)
-        self.atoll.override = lambda _key, _path: 'default'
-        self.assertEqual([e['kind'] for e in self.step(app, 400)], ['turn_ended'])
-
-    def test_a_slow_done_of_another_sender_that_looks_older_withholds_the_end(self):
-        app, run = self.reported()
-        # A hook's `done` of the turn before: older in time than our start, sent after it. Atoll takes it
-        # (its number is higher) and closes the run, while our start stays the newest in time.
-        now = int(self.clock.now * 1000)
-        run.update(state='succeeded', by_event=True)
-        self.atoll.other_event('T1', at=now - 1000, seq=(now + 5000) * 1000)
-        self.assertEqual(self.finish(app), [])
-
-    def test_a_late_registered_run_after_a_newer_event_stays_in_order(self):
-        self.marked(run=False)
-        app = self.app()
         self.run_('R1')
-        self.step(app)
-        self.clock.now += 30
-        self.atoll.other_event('T1', 'needs_input')      # an approval ping, before any run
-        ping = self.atoll.threads['T1']
-        self.atoll.register('T1')
-        [start] = self.step(app, 16)
-        self.assertLess((start['seq'], start['occurred_at']), (ping['seq'], ping['occurred_at']))
-        self.assertEqual(self.atoll.threads['T1'], ping, 'stale for Atoll: both older')
-
-    def close_then_accept(self, run, state, by_event=False):
-        """The run closes between the read and the moment Atoll has the event."""
-        def respond(key, body):
-            if Atoll.active(run):
-                self.atoll.close_run(run, state, by_event)
-            return Atoll.accept(key, body)
-        self.atoll.respond = respond
-
-    def test_own_run_closed_between_the_read_and_the_post(self):
-        for number, state in enumerate(('succeeded', 'failed', 'cancelled')):
-            thread = f'T{number}'
-            self.marked(thread, run=False)
-            run = self.atoll.register(thread)
-            app = self.app()
-            self.close_then_accept(run, state)
-            self.run_(f'R{number}', thread)
-            [start] = self.step(app, 11)              # tearDown: refused, no run was made
-            self.assertEqual((start['thread']['id'], run['state']), (thread, state))
-            self.update_run(f'R{number}', 'completed')
-            self.step(app, 11)
-
-    def test_own_run_closed_between_the_read_and_the_post_of_a_change_and_an_end(self):
-        app, run = self.reported()
-        self.close_then_accept(run, 'succeeded')
-        self.provider_turn('R1:a1', SONNET)
+        self.assertEqual(self.step(app), [])
+        self.assertIn('result=skip stale', self.log())
+        slow[0] = False
         self.assertEqual(len(self.step(app, 11)), 1)
-        self.assertEqual(self.finish(app), ['turn_ended'])
 
-    def test_a_run_held_by_routing_alone_gets_no_post_at_all(self):
-        self.marked(run=False)
-        run = self.atoll.register('T1', external=False)
+    def test_a_run_that_is_no_longer_the_threads_own_gets_no_start(self):
+        self.marked()
         app = self.app()
-        self.close_then_accept(run, 'succeeded', by_event=True)
+        run = self.atoll.runs[0]
+        item = {'id': run['id'], 'state': 'running', 'routing': run['routing'], 'harness_kind': 't3',
+                'external_run_id': 'T1'}
         self.run_('R1')
-        self.step(app)
-        self.provider_turn('R1:a1', SONNET)
-        self.step(app, 16)
-        self.assertEqual(self.finish(app), [])
-        self.assertEqual(self.atoll.requests, [])
-        self.assertIn('result=skip no-run', self.log())
+        moved = dict(item, routing={'harness': 't3', 'thread_id': 'T9'})
+        for number, detail in enumerate((answer(404), answer(200, {'execution': moved}),
+                                         answer(200, {'execution': dict(item, external_run_id='T9')}),
+                                         answer(200, {'execution': {}}), answer(500))):
+            self.atoll.override = lambda key, path, detail=detail: (
+                detail(key, path) if 'executions/' in path else 'default')
+            self.assertEqual((number, self.step(app, 16)), (number, []))
 
-    def test_an_own_run_replaced_by_routing_alone_gets_no_more_events(self):
-        app, run = self.reported()
-        self.atoll.close_run(run, 'cancelled')
-        self.atoll.register('T1', external=False)
-        self.provider_turn('R1:a1', SONNET)
-        self.assertEqual(self.step(app, 16), [])
-        self.assertEqual(self.finish(app), [])
-
-    def test_a_child_under_a_routing_only_ancestor_run_still_reports(self):
-        self.marked(run=False)
-        self.atoll.register('T1', external=False)
-        self.child()
-        app = self.app()
-        self.run_('R1', 'C1')
-        [start] = self.step(app)
-        self.assertEqual(start['thread'], {'id': 'C1', 'parent_id': 'T1'})
-        self.assertEqual(self.finish(app), ['turn_ended'])
-
-    # -- posted, but no answer -------------------------------------------------------------------
-
-    def commit_and_hang_up(self, _key, body):
-        self.atoll.record(body)
-        return None
-
-    def lost_start(self, respond):
+    def test_a_failed_or_partial_read_posts_nothing_and_is_tried_again(self):
         self.marked(run=False)
         run = self.atoll.register('T1')
-        app = self.app()
-        self.atoll.respond = respond
-        self.run_('R1')
-        self.assertEqual(len(self.step(app)), 1)
-        self.atoll.close_run(run, 'cancelled')
-        self.update_run('R1', 'completed')
-        self.atoll.respond = Atoll.accept
-        return app
-
-    def test_lost_response_then_cancelled_gives_one_end(self):
-        app = self.lost_start(self.commit_and_hang_up)
-        self.assertEqual([e['kind'] for e in self.step(app, 20)], ['turn_ended'])
-        self.assertEqual(self.step(app, 1000), [])
-        self.assertEqual(self.outbox(app), [])
-
-    def test_lost_response_then_restart_then_cancelled_gives_one_end(self):
-        app = self.restart(self.lost_start(self.commit_and_hang_up))
-        self.assertEqual([e['kind'] for e in self.step(app, 20)], ['turn_ended'])
-
-    def test_start_dropped_before_the_turn_ends_keeps_the_end(self):
-        self.marked(run=False)
-        run = self.atoll.register('T1')
-        app = self.app()
-        self.atoll.respond = self.commit_and_hang_up
-        self.run_('R1')
-        self.step(app)
-        self.atoll.respond = Atoll.accept
-        self.atoll.close_run(run, 'cancelled')
-        self.assertEqual(self.step(app, 20), [], 'the start is dropped, the turn runs on')
-        app = self.restart(app)
-        self.assertEqual(self.finish(app), ['turn_ended'])
-
-    def test_a_start_that_never_arrived_gets_no_end(self):
-        app = self.lost_start(lambda _key, _body: None)
-        self.assertEqual(self.step(app, 20), [])
-        self.assertEqual(self.outbox(app), [])
-
-    def test_a_start_that_never_arrived_gets_no_end_after_earlier_turns(self):
-        app, run = self.reported()
-        self.finish(app)
-        self.atoll.respond = lambda _key, _body: None
-        self.run_('R2')
-        self.assertEqual(len(self.step(app, 11)), 1)
-        self.atoll.respond = Atoll.accept
-        self.atoll.close_run(run, 'cancelled')
-        self.update_run('R2', 'completed')
-        self.assertEqual(self.step(app, 20), [])
-
-    def test_a_refused_start_gets_no_end(self):
-        for number, status in enumerate((400, 404, 409)):
-            thread = f'T{number}'
-            self.marked(thread, run=False)
-            run = self.atoll.register(thread)
-            app = self.app()
-            self.atoll.respond = answer(status, {'code': 'EXECUTION_THREAD_CLOSED'} if status == 409 else None)
-            self.run_(f'R{number}', thread)
-            self.assertEqual(len(self.step(app, 11)), 1)
-            self.atoll.respond = Atoll.accept
-            self.atoll.close_run(run, 'cancelled')
-            self.update_run(f'R{number}', 'completed')
-            self.assertEqual(self.step(app, 20), [])
-
-    def test_a_lost_model_change_does_not_lose_the_end(self):
-        app, run = self.reported()
-        self.atoll.respond = lambda _key, _body: None
-        self.provider_turn('R1:a1', SONNET)
-        self.step(app, 11)
-        self.atoll.respond = Atoll.accept
-        self.atoll.close_run(run, 'cancelled')
-        self.assertEqual(self.finish(app), ['turn_ended'])
-
-    def test_a_crash_between_post_and_answer_is_remembered(self):
-        def crash(*_args):
-            raise OSError('stopped here')
-
-        self.marked(run=False)
-        run = self.atoll.register('T1')
-        app = self.app()
-        app.sender.settle = crash
-        self.atoll.respond = lambda key, body: (self.atoll.record(body), Atoll.accept(key, body))[1]
-        self.run_('R1')
-        with self.assertRaises(OSError):
-            self.step(app)
-        app = self.restart(app)
-        self.atoll.respond = Atoll.accept
-        self.atoll.close_run(run, 'cancelled')
-        self.assertEqual(self.finish(app), ['turn_ended'])
-
-    def test_503_on_a_closed_run_end_is_sent_again_after_a_new_look(self):
-        app, run = self.reported()
-        self.atoll.close_run(run, 'cancelled')
-        self.atoll.respond = answer(503)
-        self.assertEqual(self.finish(app), ['turn_ended'])
-        looks = len(self.atoll.gets)
-        self.atoll.respond = Atoll.accept
-        self.assertEqual([e['kind'] for e in self.step(app, 20)], ['turn_ended'])
-        self.assertEqual(self.atoll.requests[-1]['body']['event_id'], self.atoll.requests[-2]['body']['event_id'])
-        new = [g['path'].split(f'{ORG}/')[1].split('?')[0].split('/')[0] for g in self.atoll.gets[looks:]]
-        self.assertEqual(new, ['executions', 'executions', 'agent-events'], 'runs, the run, the report')
-        self.assertEqual(self.outbox(app), [])
-
-    def test_a_failed_or_partial_read_sends_nothing_and_is_tried_again(self):
-        self.marked(run=False)
-        run = self.atoll.register('T1')
-        item = {'id': run['id'], 'state': 'running', 'routing': run['routing']}
+        item = {'id': run['id'], 'state': 'running', 'routing': run['routing'], 'harness_kind': 't3',
+                'external_run_id': 'T1'}
 
         def slow(_key, _path):
             time.sleep(0.4)
@@ -1732,63 +1347,26 @@ class RunGate(World):
         self.atoll.override = lambda _key, _path: 'default'
         self.assertEqual(len(self.step(app, 16)), 1)
 
-    def test_an_unknown_answer_keeps_a_queued_event_with_backoff(self):
+    def test_429_on_a_read_pauses_the_profile(self):
         self.marked()
         app = self.app()
+        self.atoll.override = answer(429, headers={'Retry-After': '100'})
         self.run_('R1')
         self.step(app)
-        self.atoll.override = answer(500)
-        self.update_run('R1', 'completed')
-        self.assertEqual(self.step(app, 20), [])
-        [event] = self.outbox(app)
-        self.assertEqual(event['attempts'], 1)
         self.atoll.override = lambda _key, _path: 'default'
-        self.assertEqual([e['kind'] for e in self.step(app, 11)], ['turn_ended'])
+        self.assertEqual(self.step(app, 99), [])
+        self.assertEqual(len(self.atoll.gets), 1)
+        self.assertEqual(len(self.step(app, 2)), 1)
 
-    def test_run_closed_while_the_start_waits_drops_it_until_a_new_run(self):
-        self.marked(run=False)
-        run = self.atoll.register('T1')
-        app = self.app()
-        self.atoll.respond = answer(503)
-        self.run_('R1')
-        [first] = self.step(app)
-        self.atoll.respond = Atoll.accept
-        self.atoll.close_run(run, by_event=True)
-        self.assertEqual(self.step(app, 60), [])
-        self.assertEqual(self.outbox(app), [])
-        self.assertEqual(self.step(app, 60), [])
-        self.atoll.register('T1')
-        [again] = self.step(app, 16)
-        self.assertEqual((again['kind'], again['runtime']['turn_id']), ('turn_started', first['runtime']['turn_id']))
-        self.assertGreater(again['seq'], first['seq'])
-
-    def test_a_replay_after_downtime_asks_again(self):
-        self.marked('T1', run=False)
-        self.marked('T2', run=False)
-        never, accepted = self.atoll.register('T1'), self.atoll.register('T2')
-        app = self.app()
-        self.run_('R2', 'T2')
-        self.step(app)
-        self.atoll.respond = answer(503)
-        self.run_('R1', 'T1')
-        self.update_run('R2', 'completed')
-        self.step(app)
-        app.close()
-        self.apps.remove(app)
-        self.atoll.respond = Atoll.accept
-        self.atoll.close_run(never, by_event=True)
-        self.atoll.close_run(accepted, by_event=True)
-        app = self.app()
-        self.assertEqual(self.step(app, 600), [])
-        self.assertEqual(self.outbox(app), [])
-
-    def test_another_thread_or_no_routing_is_no_run(self):
+    def test_another_thread_or_no_routing_or_routing_alone_is_no_run(self):
         self.marked(run=False)
         self.atoll.register('OTHER')
         self.atoll.register('T1', routing=False)
+        self.atoll.register('T1', external=False)
         app = self.app()
         self.run_('R1')
         self.assertEqual(self.step(app), [])
+        self.assertEqual(self.finish(app), [])
 
     def test_more_than_a_hundred_active_runs(self):
         self.marked(run=False)
@@ -1798,31 +1376,278 @@ class RunGate(World):
         app = self.app()
         self.run_('R1')
         self.assertEqual(len(self.step(app)), 1)
-        self.assertEqual([g['path'].rsplit('=', 1)[1] for g in self.atoll.gets], ['0', '100'])
+        self.assertEqual([g['path'].rsplit('=', 1)[1] for g in self.atoll.gets if 'offset=' in g['path']],
+                         ['0', '100'])
 
-    def child(self, parent='T1', thread='C1'):
-        self.thread(thread, self.root / 'worktrees' / 'T1', parent=parent, relation='subagent')
+    def test_a_start_dropped_while_waiting_comes_again_when_running(self):
+        self.marked(run=False)
+        run = self.atoll.register('T1')
+        app = self.app()
+        self.atoll.respond = answer(503)
+        self.run_('R1')
+        [first] = self.step(app)
+        self.atoll.respond = Atoll.accept
+        run['state'] = 'waiting'
+        self.assertEqual(self.step(app, 60), [])
+        self.assertEqual(self.outbox(app), [])
+        run['state'] = 'running'
+        [again] = self.step(app, 16)
+        self.assertEqual((again['kind'], again['runtime']['turn_id']), ('turn_started', first['runtime']['turn_id']))
+        self.assertGreater(again['seq'], first['seq'])
 
-    def test_sub_agent_without_an_active_ancestor_run_sends_nothing(self):
+
+class ModelChanges(Gated):
+    def test_a_change_while_the_run_is_not_running_is_left_to_the_end(self):
+        app, run = self.reported()
+        run['state'] = 'waiting'
+        self.provider_turn('R1:a1', SONNET)
+        self.assertEqual(self.step(app, 11), [])
+        self.assertEqual(self.outbox(app), [])
+        run['state'] = 'running'
+        self.assertEqual(self.step(app, 30), [], 'the change is not brought up again')
+        self.update_run('R1', 'completed')
+        [end] = self.step(app, 2)
+        self.assertEqual((end['kind'], end['runtime']['model']), ('turn_ended', SONNET))
+
+    def test_a_change_while_running_is_posted(self):
+        app, _ = self.reported()
+        self.provider_turn('R1:a1', SONNET)
+        [change] = self.step(app, 11)
+        self.assertEqual((change['kind'], change['runtime']['model']), ('turn_started', SONNET))
+
+
+class Ends(Gated):
+    """An end says `ended`: it can change no run and create none, so no run is asked about."""
+
+    def test_the_end_of_a_posted_start_needs_no_read(self):
+        app, _ = self.reported()
+        looks = len(self.atoll.gets)
+        self.atoll.override = answer(500)
+        self.assertEqual(self.finish(app), ['turn_ended'])
+        self.assertEqual(len(self.atoll.gets), looks)
+
+    def test_the_end_goes_once_after_the_run_was_closed(self):
+        app = self.app()
+        cases = [('succeeded', False, {}), ('failed', False, {}), ('cancelled', False, {}),
+                 ('succeeded', True, {}), ('failed', True, {}), ('cancelled', False, {'newer': True})]
+        for number, (state, by_event, more) in enumerate(cases):
+            thread = f'T{number}'
+            self.marked(thread, run=False)
+            run = self.atoll.register(thread)
+            self.run_(f'R{number}', thread)
+            self.assertEqual(len(self.step(app, 16)), 1)
+            self.atoll.close_run(run, state, by_event)
+            if more:
+                self.atoll.register(thread, external=False)
+            self.assertEqual(self.finish(app, f'R{number}'), ['turn_ended'])
+            self.assertEqual(self.step(app, 1000), [])
+        self.assertEqual(self.outbox(app), [])
+
+    def test_never_running_gives_one_end_with_the_tool_and_model(self):
+        for number, state in enumerate(('assigned', 'waiting', 'needs_human')):
+            thread = f'T{number}'
+            self.marked(thread, run=False)
+            self.atoll.register(thread, state=state)
+            app = self.app()
+            self.run_(f'R{number}', thread)
+            self.step(app)
+            self.update_run(f'R{number}', 'completed')
+            [end] = self.step(app, 5)
+            self.assertEqual((end['kind'], end['thread']['id'], end['runtime']['tool'], end['runtime']['model']),
+                             ('turn_ended', thread, 'claude-code', OPUS))
+            self.assertEqual(self.step(app, 1000), [])
+
+    def test_a_run_registered_just_before_the_end_gets_the_end_only(self):
+        self.marked(run=False)
+        app = self.app()
+        self.run_('R1')
+        self.step(app)
+        self.atoll.register('T1')
+        self.assertEqual(self.finish(app), ['turn_ended'])
+
+    def test_a_run_closed_before_the_end_of_a_held_turn_gets_nothing(self):
+        app, run = self.held()
+        self.atoll.close_run(run)
+        self.assertEqual(self.finish(app), [])
+        self.assertEqual(self.outbox(app), [])
+
+    def test_an_end_alone_is_kept_while_atoll_cannot_be_asked(self):
+        app, _ = self.held()
+        self.atoll.override = answer(500)
+        self.assertEqual(self.finish(app), [])
+        self.assertEqual(len(self.outbox(app)), 1)
+        self.atoll.override = lambda _key, _path: 'default'
+        self.assertEqual([e['kind'] for e in self.step(app, 11)], ['turn_ended'])
+
+    def test_an_end_alone_expires_like_anything_never_posted(self):
+        app, _ = self.held()
+        self.atoll.override = answer(500)
+        self.finish(app)
+        self.clock.now += tr.UNSTARTED_TTL + 1
+        app.tracker.maintain()
+        self.assertEqual(self.outbox(app), [])
+
+    def test_off_with_a_held_turn_says_nothing_and_on_starts_it_when_running(self):
+        started = self.now()
+        app, run = self.held()
+        self.assertEqual(app.close_open(limit=1), (0, 0))
+        self.assertEqual(self.atoll.requests, [])
+        app = self.restart(app)
+        self.assertEqual(self.step(app, 20), [])
+        run['state'] = 'running'
+        [start] = self.step(app, 20)
+        self.assertEqual((start['kind'], start['occurred_at']), ('turn_started', started))
+
+    def test_off_with_a_start_not_taken_yet_says_nothing_once_the_run_is_not_running(self):
+        self.marked(run=False)
+        run = self.atoll.register('T1')
+        app = self.app()
+        self.atoll.respond = answer(401)
+        self.run_('R1')
+        self.assertEqual(len(self.step(app)), 1)
+        run['state'] = 'waiting'
+        self.clock.now += 901
+        self.atoll.respond = Atoll.accept
+        self.assertEqual(app.close_open(limit=1), (1, 0))
+        self.assertEqual([r['body']['kind'] for r in self.atoll.requests], ['turn_started'], 'only the refused try')
+
+    # -- posted, but no answer -------------------------------------------------------------------
+
+    def commit_and_hang_up(self, _key, body):
+        self.atoll.record(body)
+
+    def lost_start(self, respond):
+        self.marked(run=False)
+        run = self.atoll.register('T1')
+        app = self.app()
+        self.atoll.respond = respond
+        self.run_('R1')
+        self.assertEqual(len(self.step(app)), 1)
+        self.atoll.close_run(run, 'cancelled')
+        self.update_run('R1', 'completed')
+        self.atoll.respond = Atoll.accept
+        return app
+
+    def test_lost_answer_then_closed_run_gives_one_end(self):
+        app = self.lost_start(self.commit_and_hang_up)
+        self.assertEqual([e['kind'] for e in self.step(app, 20)], ['turn_ended'])
+        self.assertEqual(self.step(app, 1000), [])
+        self.assertEqual(self.outbox(app), [])
+
+    def test_lost_answer_then_restart_gives_one_end(self):
+        app = self.restart(self.lost_start(self.commit_and_hang_up))
+        self.assertEqual([e['kind'] for e in self.step(app, 20)], ['turn_ended'])
+
+    def test_a_start_that_got_no_answer_gets_its_end_even_if_it_never_arrived(self):
+        app = self.lost_start(lambda _key, _body: None)
+        self.assertEqual([e['kind'] for e in self.step(app, 20)], ['turn_ended'])
+
+    def test_a_refused_start_is_no_start(self):
+        for number, status in enumerate((400, 404, 409)):
+            thread = f'T{number}'
+            self.marked(thread, run=False)
+            run = self.atoll.register(thread)
+            app = self.app()
+            self.atoll.respond = answer(status, {'code': 'EXECUTION_THREAD_CLOSED'} if status == 409 else None)
+            self.run_(f'R{number}', thread)
+            self.assertEqual(len(self.step(app, 11)), 1)
+            self.assertEqual(app.store.all('SELECT * FROM posted'), [])
+            self.atoll.respond = Atoll.accept
+            self.atoll.close_run(run, 'cancelled')
+            self.update_run(f'R{number}', 'completed')
+            self.assertEqual(self.step(app, 20), [])
+
+    def test_no_answer_and_then_a_refusal_still_counts_as_posted(self):
+        self.marked()
+        app = self.app()
+        self.atoll.respond = lambda _key, _body: None
+        self.run_('R1')
+        self.step(app)
+        self.atoll.respond = answer(401)
+        self.step(app, 301)
+        [row] = app.store.all('SELECT accepted, unanswered FROM posted')
+        self.assertEqual(row, {'accepted': 0, 'unanswered': 1})
+        self.update_run('R1', 'completed')
+        self.atoll.respond = Atoll.accept
+        self.assertEqual([e['kind'] for e in self.step(app, 901)][-1], 'turn_ended')
+
+    def test_a_crash_between_post_and_answer_is_remembered(self):
+        def crash(*_args):
+            raise OSError('stopped here')
+
+        self.marked(run=False)
+        run = self.atoll.register('T1')
+        app = self.app()
+        app.sender.settle = crash
+        self.run_('R1')
+        with self.assertRaises(OSError):
+            self.step(app)
+        app = self.restart(app)
+        self.atoll.close_run(run, 'cancelled')
+        self.assertEqual(self.finish(app), ['turn_ended'])
+
+    def test_503_on_an_end_is_sent_again_with_the_same_id(self):
+        app, run = self.reported()
+        self.atoll.close_run(run, 'cancelled')
+        self.atoll.respond = answer(503)
+        self.assertEqual(self.finish(app), ['turn_ended'])
+        self.atoll.respond = Atoll.accept
+        self.assertEqual([e['kind'] for e in self.step(app, 20)], ['turn_ended'])
+        self.assertEqual(self.atoll.requests[-1]['body']['event_id'], self.atoll.requests[-2]['body']['event_id'])
+
+    def test_400_naming_runtime_on_an_end_alone(self):
+        app, _ = self.held()
+        self.atoll.respond = lambda key, body: (
+            (400, {}, {'error': 'Invalid agent event: runtime', 'code': 'INVALID_AGENT_EVENT'})
+            if 'runtime' in body else Atoll.accept(key, body))
+        self.update_run('R1', 'completed')
+        first, second = self.step(app, 5)
+        self.assertEqual((first['event_id'], 'runtime' in second), (second['event_id'], False))
+        self.assertEqual(self.outbox(app), [])
+
+    def test_a_replay_after_downtime_asks_for_starts_not_for_ends(self):
+        self.marked('T1', run=False)
+        self.marked('T2', run=False)
+        never, posted = self.atoll.register('T1'), self.atoll.register('T2')
+        app = self.app()
+        self.run_('R2', 'T2')
+        self.step(app)
+        self.atoll.override = self.atoll.respond = answer(503)
+        self.run_('R1', 'T1')
+        self.update_run('R2', 'completed')
+        self.step(app)
+        app.close()
+        self.apps.remove(app)
+        self.atoll.override, self.atoll.respond = lambda _key, _path: 'default', Atoll.accept
+        never['state'] = posted['state'] = 'waiting'
+        app = self.app()
+        self.assertEqual([(e['thread']['id'], e['kind']) for e in self.step(app, 600)], [('T2', 'turn_ended')])
+
+
+class SubAgents(Gated):
+    """A sub-agent without a task link: its events are unlinked in Atoll and touch no run."""
+
+    def test_without_an_active_ancestor_run_nothing_is_sent(self):
         self.marked(run=False)
         self.child()
         app = self.app()
         self.run_('R1', 'C1')
         self.assertEqual(self.step(app), [])
+        self.assertEqual(self.finish(app), [])
 
-    def test_sub_agent_with_its_own_task_link_needs_its_own_run(self):
-        self.marked()
-        self.child()
-        self.atoll.links['C1'] = 'another-issue'
-        app = self.app()
-        self.run_('R1', 'C1')
-        self.assertEqual(self.step(app), [])
-        self.assertEqual(self.step(app, 30), [])
-        self.atoll.register('C1')
-        [start] = self.step(app, 16)
-        self.assertEqual(start['thread'], {'id': 'C1', 'parent_id': 'T1'})
+    def test_under_an_ancestor_run_in_any_state_and_of_any_kind(self):
+        for number, (state, external) in enumerate((('waiting', True), ('assigned', True), ('running', False))):
+            parent, child = f'P{number}', f'C{number}'
+            self.marked(parent, run=False)
+            self.atoll.register(parent, state=state, external=external)
+            self.thread(child, self.root / 'worktrees' / parent, parent=parent, relation='subagent')
+            app = self.app()
+            self.run_(f'R{number}', child)
+            [start] = self.step(app, 11)
+            self.assertEqual(start['thread'], {'id': child, 'parent_id': parent})
+            self.assertEqual(self.finish(app, f'R{number}'), ['turn_ended'])
 
-    def test_sub_agent_counts_for_a_grandparent_and_ends_after_its_run(self):
+    def test_a_grandparent_counts_and_the_end_needs_no_link_check(self):
         self.marked(run=False)
         run = self.atoll.register('T1')
         self.child(thread='M1')
@@ -1832,11 +1657,25 @@ class RunGate(World):
         [start] = self.step(app)
         self.assertEqual(start['thread'], {'id': 'C1', 'parent_id': 'M1'})
         self.atoll.close_run(run, by_event=True)
-        self.update_run('R1', 'completed')
-        [end] = self.step(app, 20)
-        self.assertEqual((end['kind'], end['thread']), ('turn_ended', start['thread']))
+        looks = len(self.atoll.gets)
+        self.assertEqual(self.finish(app), ['turn_ended'])
+        self.assertEqual(len(self.atoll.gets), looks)
 
-    def test_the_link_of_a_sub_agent_is_read_last_before_every_send(self):
+    def test_with_its_own_task_link_it_needs_its_own_running_run(self):
+        self.marked()
+        self.child()
+        self.atoll.links['C1'] = 'another-issue'
+        app = self.app()
+        self.run_('R1', 'C1')
+        self.assertEqual(self.step(app), [])
+        own = self.atoll.register('C1', state='assigned')
+        self.assertEqual(self.step(app, 16), [])
+        self.assertIn('result=hold run-assigned', self.log())
+        own['state'] = 'running'
+        [start] = self.step(app, 16)
+        self.assertEqual(start['thread'], {'id': 'C1', 'parent_id': 'T1'})
+
+    def test_the_link_is_read_last_before_every_start(self):
         self.marked(run=False)
         self.atoll.register('T1')
         self.child()
@@ -1849,11 +1688,10 @@ class RunGate(World):
         self.provider_turn('R1:a1', SONNET)
         self.step(app, 1)
         self.finish(app)
-        # Each send follows its own read of the link, also within the 10 s that the runs are kept.
-        self.assertEqual(order, ['runs', 'link', 'link', 'turn_started', 'link', 'turn_started',
-                                 'link', 'turn_ended'])
+        # One look for the run, then before each start its own read of the link; the end reads nothing.
+        self.assertEqual(order, ['runs', 'link', 'link', 'turn_started', 'link', 'turn_started', 'turn_ended'])
 
-    def test_a_link_answer_older_than_two_seconds_is_not_sent_on(self):
+    def test_a_link_answer_older_than_two_seconds_is_not_posted_on(self):
         self.marked(run=False)
         self.atoll.register('T1')
         self.child()
@@ -1872,15 +1710,34 @@ class RunGate(World):
         slow[0] = False
         self.assertEqual(len(self.step(app, 11)), 1)
 
-    def test_a_sub_agent_linked_before_the_send_gets_nothing(self):
+    def test_a_list_of_runs_older_than_ten_seconds_is_read_again(self):
         self.marked(run=False)
         self.atoll.register('T1')
         self.child()
         app = self.app()
+        reads = []
+
+        def slow_link(_key, path):
+            if 'thread_id=' in path:
+                reads.append(path)
+                if len(reads) == 2:                # the send's own read: the list is now too old
+                    self.clock.now += 11
+            return 'default'
+
+        self.atoll.override = slow_link
         self.run_('R1', 'C1')
-        self.step(app)
+        self.assertEqual(self.step(app), [])
+        self.assertEqual(len(self.step(app, 11)), 1)
+        self.assertEqual(self.lists(), 2)
+
+    def test_linked_before_the_start_goes_out_it_gets_nothing(self):
+        self.marked(run=False)
+        self.atoll.register('T1')
+        self.child()
+        app = self.app()
         self.atoll.links['C1'] = 'linked-by-hand'
-        self.assertEqual(self.finish(app), [])
+        self.run_('R1', 'C1')
+        self.assertEqual(self.step(app), [])
 
     def test_thirty_reads_a_minute_per_profile(self):
         self.marked()
@@ -1896,52 +1753,122 @@ class RunGate(World):
             self.step(app, 61)
         self.assertEqual(len({r['body']['thread']['id'] for r in self.atoll.requests}), 35)
 
-    def test_slow_reads_for_a_closed_run_are_made_again(self):
-        app, run = self.reported()
-        self.atoll.close_run(run, 'cancelled')
-        slow = []
 
-        def override(_key, path):
-            if 'report' in path and not slow:
-                slow.append(path)
-                self.clock.now += 11
-            return 'default'
+class RemainingRace(Gated):
+    """The known limit: what happens in the moment between our last read and the moment Atoll has a start
+    cannot be prevented from this side. Each test shows what then happens."""
 
-        self.atoll.override = override
-        looks = len(self.atoll.gets)
-        self.assertEqual(self.finish(app), [])
-        self.assertEqual([e['kind'] for e in self.step(app, 11)], ['turn_ended'])
-        self.assertEqual(sum('report' in g['path'] for g in self.atoll.gets[looks:]), 2)
+    def in_between(self, change):
+        def respond(key, body):
+            change()
+            return Atoll.accept(key, body)
+        self.atoll.respond = respond
 
-    def test_reads_older_than_ten_seconds_are_made_again_before_a_post(self):
-        self.marked()
-        self.child()
+    def test_the_agent_sets_waiting_between_the_read_and_the_post_and_our_start_moves_it_back_to_running(self):
+        self.marked(run=False)
+        run = self.atoll.register('T1')
         app = self.app()
-        reads = []
+        self.in_between(lambda: run.update(state='waiting'))
+        self.run_('R1')
+        self.assertEqual(len(self.step(app)), 1)
+        self.assertEqual((run['state'], self.atoll.changed), ('running', [('turn_started', 'waiting', 'running')]))
+        self.atoll.changed.clear()
 
-        def slow_link(_key, path):
-            if 'thread_id=' in path:
-                reads.append(path)
-                if len(reads) == 2:               # the send's own read: the runs are now too old
-                    self.clock.now += 11
-            return 'default'
-
-        self.atoll.override = slow_link
-        self.run_('R1', 'C1')
-        self.assertEqual(self.step(app), [])
-        self.assertEqual(len(self.step(app, 11)), 1)
-        self.assertEqual(sum('executions?' in g['path'] for g in self.atoll.gets), 2)
-
-    def test_429_on_a_read_pauses_the_profile(self):
-        self.marked()
+    def test_another_program_closes_the_run_in_that_moment_and_our_start_makes_a_new_run(self):
+        self.marked(run=False)
+        run = self.atoll.register('T1')
         app = self.app()
-        self.atoll.override = answer(429, headers={'Retry-After': '100'})
+        self.in_between(lambda: self.atoll.close_run(run, by_event=True))
         self.run_('R1')
         self.step(app)
-        self.atoll.override = lambda _key, _path: 'default'
-        self.assertEqual(self.step(app, 99), [])
-        self.assertEqual(len(self.atoll.gets), 1)
-        self.assertEqual(len(self.step(app, 2)), 1)
+        self.assertEqual(len(self.atoll.created), 1)
+        self.atoll.created.clear()
+
+    def test_a_person_links_a_sub_agent_in_that_moment_and_our_start_makes_a_run(self):
+        self.marked(run=False)
+        self.atoll.register('T1')
+        self.child()
+        app = self.app()
+        self.in_between(lambda: self.atoll.links.update(C1='linked-by-hand'))
+        self.run_('R1', 'C1')
+        self.step(app)
+        self.assertEqual(len(self.atoll.created), 1)
+        self.atoll.created.clear()
+
+    def test_the_agent_closing_its_run_in_that_moment_is_harmless(self):
+        for state in ('succeeded', 'failed', 'cancelled'):
+            thread = state
+            self.marked(thread, run=False)
+            run = self.atoll.register(thread)
+            app = self.app()
+            self.in_between(lambda: self.atoll.close_run(run, state))
+            self.run_(thread, thread)
+            self.assertEqual(len(self.step(app, 11)), 1)
+            self.update_run(thread, 'completed')
+            self.step(app, 11)
+
+
+# The state file of the version before this one: its schema, as it was.
+OLD_STATE = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS turns (
+  key TEXT PRIMARY KEY, source TEXT NOT NULL, ref TEXT NOT NULL, thread_id TEXT NOT NULL, parent_id TEXT,
+  ancestors TEXT, bot TEXT, phase TEXT NOT NULL DEFAULT 'new', live INTEGER NOT NULL DEFAULT 0,
+  cycle INTEGER NOT NULL DEFAULT 0, tool TEXT, model TEXT, n INTEGER NOT NULL DEFAULT 0, start_ms INTEGER,
+  found REAL NOT NULL, look_at REAL, wait REAL, done_at REAL, check_at REAL, decision TEXT);
+CREATE INDEX IF NOT EXISTS turns_phase ON turns(phase);
+CREATE TABLE IF NOT EXISTS threads (
+  thread_id TEXT PRIMARY KEY, last_ms INTEGER NOT NULL DEFAULT 0, owner TEXT,
+  refused_until REAL NOT NULL DEFAULT 0, used REAL NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, turn_key TEXT NOT NULL, bot TEXT NOT NULL,
+  event_id TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  next_at REAL NOT NULL DEFAULT 0, refused TEXT NOT NULL DEFAULT '', no_runtime INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS outbox_thread ON outbox(thread_id, id);
+CREATE INDEX IF NOT EXISTS outbox_turn ON outbox(turn_key);
+-- A start that was posted. cycle: `off` then `on` starts a turn a second time. since: the turn's start, or the first
+-- POST when that is earlier. ids: the turn_started events posted for it.
+CREATE TABLE IF NOT EXISTS starts (
+  id TEXT PRIMARY KEY, turn_key TEXT NOT NULL, accepted INTEGER NOT NULL, run_id TEXT, profile TEXT,
+  since REAL NOT NULL, ids TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sends (profile TEXT NOT NULL, kind TEXT NOT NULL, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS pauses (profile TEXT PRIMARY KEY, until REAL NOT NULL);
+"""
+
+
+class Upgrade(Gated):
+    def test_a_state_file_of_the_version_before(self):
+        """T1: a turn with an accepted start, still running. T2: a turn that ended, its start without an answer
+        and its end, with a status word, still queued."""
+        self.marked('T1', run=False)
+        self.marked('T2', run=False)
+        db = sqlite3.connect(self.state / 'state.sqlite', isolation_level=None)
+        db.executescript(OLD_STATE)
+        now = self.clock.now
+        self.run_('R1', 'T1')
+        self.run_('R2', 'T2', status='completed')
+        for key, thread, phase, accepted in (('R1', 'T1', 'open', 1), ('R2', 'T2', 'done', 0)):
+            db.execute("INSERT INTO turns(key, source, ref, thread_id, ancestors, bot, phase, live, tool, model, n, "
+                       "start_ms, found, done_at) VALUES (?, 'run', ?, ?, '[]', 'grokky', ?, 1, 'claude-code', ?, 1, "
+                       "?, ?, ?)", (key, key, thread, phase, OPUS, int(now * 1000), now, now if phase == 'done' else None))
+            db.execute('INSERT INTO threads(thread_id, last_ms, used) VALUES (?, ?, ?)',
+                       (thread, int(now * 1000) + 5, now))
+            db.execute('INSERT INTO starts VALUES (?, ?, ?, ?, ?, ?, ?)',
+                       (f'{key}#0', key, accepted, 'run', 'grokky', now, '[]'))
+        old = {'kind': 'turn_ended', 'thread_id': 'T2', 'parent_id': None, 'status': 'milestone', 'start': 'R2#0',
+               'at': int(now * 1000) + 5, 'tool': 'claude-code', 'model': OPUS, 'live': True, 'ancestors': [],
+               'turn_id': str(uuid.uuid4())}
+        db.execute("INSERT INTO outbox(thread_id, turn_key, bot, event_id, data, created) VALUES "
+                   "('T2', 'R2', 'grokky', ?, ?, ?)", (str(uuid.uuid4()), json.dumps(old), now))
+        db.close()
+        app = self.app()
+        [queued] = self.step(app)
+        self.assertEqual((queued['thread']['id'], queued['status']), ('T2', 'ended'))
+        self.update_run('R1', 'completed')
+        [end] = self.step(app, 5)
+        self.assertEqual((end['thread']['id'], end['status']), ('T1', 'ended'))
+        self.assertEqual(self.atoll.gets, [], 'ends of posted starts need no read')
+        self.assertEqual(app.store.all("SELECT name FROM sqlite_master WHERE name = 'starts'"), [])
 
 
 class Process(World):
