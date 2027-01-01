@@ -67,12 +67,11 @@ RUN_CHECK = 15           # seconds between looks for the run of a turn that has 
 SNAPSHOT_AGE = 10        # what is read from Atoll counts this long before a send
 READ_RATE = 30           # reads a minute per profile
 PAGES = 20               # of 100 active runs: more than that counts as unknown
-TIMELINE_LIMIT = 200     # Atoll returns at most this many events of a task
 READ_MAX = 4 << 20
 ANCESTORS = 5
 
-# Of an outbox row (o) and its turn (t): does it belong to a start that Atoll took?
-ACCEPTED = "(COALESCE(t.accepted, 0) OR json_extract(o.data, '$.run') IS NOT NULL)"
+# Of an outbox row (o): does it belong to a start that Atoll certainly took?
+ACCEPTED = "EXISTS (SELECT 1 FROM starts WHERE id = json_extract(o.data, '$.start') AND accepted)"
 
 
 def field(path):
@@ -108,9 +107,8 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS turns (
   key TEXT PRIMARY KEY, source TEXT NOT NULL, ref TEXT NOT NULL, thread_id TEXT NOT NULL, parent_id TEXT,
   ancestors TEXT, bot TEXT, phase TEXT NOT NULL DEFAULT 'new', live INTEGER NOT NULL DEFAULT 0,
-  accepted INTEGER NOT NULL DEFAULT 0, tool TEXT, model TEXT, n INTEGER NOT NULL DEFAULT 0, start_ms INTEGER,
-  found REAL NOT NULL, look_at REAL, wait REAL, done_at REAL, check_at REAL, run_id TEXT, run_profile TEXT,
-  decision TEXT);
+  cycle INTEGER NOT NULL DEFAULT 0, tool TEXT, model TEXT, n INTEGER NOT NULL DEFAULT 0, start_ms INTEGER,
+  found REAL NOT NULL, look_at REAL, wait REAL, done_at REAL, check_at REAL, decision TEXT);
 CREATE INDEX IF NOT EXISTS turns_phase ON turns(phase);
 CREATE TABLE IF NOT EXISTS threads (
   thread_id TEXT PRIMARY KEY, last_ms INTEGER NOT NULL DEFAULT 0, owner TEXT,
@@ -118,9 +116,15 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, turn_key TEXT NOT NULL, bot TEXT NOT NULL,
   event_id TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-  next_at REAL NOT NULL DEFAULT 0, refused TEXT NOT NULL DEFAULT '', no_runtime INTEGER NOT NULL DEFAULT 0);
+  next_at REAL NOT NULL DEFAULT 0, refused TEXT NOT NULL DEFAULT '', no_runtime INTEGER NOT NULL DEFAULT 0,
+  unsure INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS outbox_thread ON outbox(thread_id, id);
 CREATE INDEX IF NOT EXISTS outbox_turn ON outbox(turn_key);
+-- What Atoll has, or may have, of a turn's start. cycle: `off` then `on` starts a turn a second time.
+-- posted: the events of this service that may be the newest one Atoll has of the turn.
+CREATE TABLE IF NOT EXISTS starts (
+  id TEXT PRIMARY KEY, turn_key TEXT NOT NULL, accepted INTEGER NOT NULL, run_id TEXT, profile TEXT,
+  posted TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (profile TEXT NOT NULL, kind TEXT NOT NULL, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS pauses (profile TEXT PRIMARY KEY, until REAL NOT NULL);
 '''
@@ -166,6 +170,10 @@ def read_json(path):
     except (OSError, ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def start_id(turn):
+    return f"{turn['key']}#{turn['cycle']}"
 
 
 def text_of(value):
@@ -376,17 +384,25 @@ class Store:
         self.run(f"UPDATE turns SET {', '.join(c + ' = ?' for c in columns)} WHERE key = ?",
                  *[turn[c] for c in columns], turn['key'])
 
+    def start_of(self, start):
+        """The record of a start that Atoll has or may have, or None."""
+        row = self.one('SELECT * FROM starts WHERE id = ?', start)
+        return row and dict(row, posted=json.loads(row['posted']))
+
+    def save_start(self, start, turn_key, record):
+        if not record['accepted'] and not record['posted']:
+            return self.run('DELETE FROM starts WHERE id = ?', start)
+        self.run('INSERT OR REPLACE INTO starts VALUES (?, ?, ?, ?, ?, ?)', start, turn_key, record['accepted'],
+                 record['run_id'], record['profile'], json.dumps(record['posted']))
+
     def queue(self, log, turn, kind, at, now, status=None):
         """Puts one event of a turn in the outbox. Returns the time it carries. Call inside tx()."""
         thread = self.thread(turn['thread_id'], now)
         at = max(at, thread['last_ms'] + 1)          # strictly increasing per thread
         self.run('UPDATE threads SET last_ms = ? WHERE thread_id = ?', at, turn['thread_id'])
         turn['n'] += 1
-        # An end keeps the run of its accepted start with it: the turn may be looked at afresh before
-        # the event goes (`off`, then `on`).
-        run = [turn['run_id'], turn['run_profile']] if kind == 'turn_ended' and turn['accepted'] else None
         data = {'kind': kind, 'thread_id': turn['thread_id'], 'parent_id': turn['parent_id'], 'status': status,
-                'run': run,
+                'start': start_id(turn),
                 'at': at, 'tool': turn['tool'], 'model': turn['model'], 'live': bool(turn['live']),
                 'ancestors': json.loads(turn['ancestors'] or '[]'),
                 'turn_id': str(uuid.uuid5(NAMESPACE, turn['key']))}
@@ -398,8 +414,7 @@ class Store:
                  str(uuid.uuid5(NAMESPACE, f"{turn['key']}\n{turn['n']}")), json.dumps(data), now)
         # Bounded: whole turns go, never accepted ones first.
         while self.one('SELECT count(*) AS n FROM outbox')['n'] > OUTBOX_MAX:
-            victim = self.one('SELECT o.turn_key AS key FROM outbox o LEFT JOIN turns t ON t.key = o.turn_key '
-                              f'ORDER BY {ACCEPTED}, o.id LIMIT 1')
+            victim = self.one(f'SELECT turn_key AS key FROM outbox o ORDER BY {ACCEPTED}, id LIMIT 1')
             self.run('DELETE FROM outbox WHERE turn_key = ?', victim['key'])
             log('outbox full, dropped the events of one turn')
         return at
@@ -585,8 +600,7 @@ class Tracker:
         """Moves one tracked turn as far as T3's record allows. view is None when the row is gone."""
         if not valid_thread(turn['thread_id']):
             return self.finish(turn, now)
-        # A start is on its way or was taken: only then is there anything to end.
-        started = turn['phase'] == 'open' or turn['phase'] == 'gated' and turn['accepted']
+        started = self.started(turn)
         if view is None:
             if started:
                 self.store.queue(self.log, turn, 'turn_ended', int(now * 1000), now, status='idle')
@@ -602,7 +616,7 @@ class Tracker:
         if turn['phase'] == 'closed' or self.config.live and started and not turn['live']:
             if terminal:
                 return self.finish(turn, now)
-            turn.update(phase='new', accepted=0, run_id=None, run_profile=None, tool=None, model=None, look_at=now)
+            turn.update(phase='new', cycle=turn['cycle'] + 1, tool=None, model=None, look_at=now)
 
         if turn['phase'] == 'new':
             if terminal:                      # it ended before a run was seen: nothing at all
@@ -622,6 +636,10 @@ class Tracker:
                 self.store.queue(self.log, turn, 'turn_ended', ended, now,
                                  status=self.status_word(turn, view, ended))
             self.finish(turn, now)
+
+    def started(self, turn):
+        """Is a start on its way, or may Atoll have one? Only then is there anything to end."""
+        return turn['phase'] == 'open' or turn['phase'] == 'gated' and self.store.start_of(start_id(turn)) is not None
 
     def prepare(self, turn, view, now):
         """Finds bot and driver of a running turn, then hands it to the gate (phase 'gated')."""
@@ -713,14 +731,15 @@ class Tracker:
     def maintain(self):
         now = self.clock()
         with self.store.tx() as store:
-            for row in store.all(f'SELECT o.turn_key AS key, max({ACCEPTED}) AS accepted, min(o.created) AS oldest '
-                                 'FROM outbox o LEFT JOIN turns t ON t.key = o.turn_key GROUP BY o.turn_key'):
+            for row in store.all(f'SELECT turn_key AS key, max({ACCEPTED}) AS accepted, min(created) AS oldest '
+                                 'FROM outbox o GROUP BY turn_key'):
                 if not row['accepted'] and row['oldest'] < now - UNSTARTED_TTL:
                     store.run('DELETE FROM outbox WHERE turn_key = ?', row['key'])
                     self.log('expired the events of a turn whose start was never accepted')
             store.run('DELETE FROM outbox WHERE created < ?', now - ACCEPTED_TTL)
             store.run("DELETE FROM turns WHERE phase = 'done' AND done_at < ? AND key NOT IN "
                       '(SELECT turn_key FROM outbox)', now - REMEMBER)
+            store.run('DELETE FROM starts WHERE turn_key NOT IN (SELECT key FROM turns)')
             store.run('DELETE FROM threads WHERE used < ? AND thread_id NOT IN (SELECT thread_id FROM outbox) '
                       "AND thread_id NOT IN (SELECT thread_id FROM turns WHERE phase != 'done')",
                       now - THREAD_MEMORY)
@@ -732,7 +751,7 @@ class Tracker:
         closed = 0
         with self.store.tx() as store:
             for turn in store.all("SELECT * FROM turns WHERE phase IN ('open', 'gated')"):
-                if turn['phase'] == 'open' or turn['accepted']:
+                if self.started(turn):
                     store.queue(self.log, turn, 'turn_ended', int(now * 1000), now, status='idle')
                     closed += 1
                 turn.update(phase='closed', check_at=None)
@@ -894,9 +913,11 @@ class Gate:
         return hit[1]
 
     def runs(self, choice):
-        """thread id -> id of its active run, from all pages of the agent's active runs."""
+        """The agent's active runs, from all pages, as two maps of thread id -> run id. own: the run was
+        made for the thread (Atoll finds it again once it is closed, and refuses another event).
+        routed: any run that holds the thread now."""
         def fetch():
-            found, seen, offset = {}, set(), 0
+            own, routed, seen, offset = {}, {}, set(), 0
             for _ in range(PAGES):
                 data = self.read(choice, f'executions?active=true&limit=100&offset={offset}')
                 items, total = each(data.get('executions')), data.get('total')
@@ -907,11 +928,15 @@ class Gate:
                     if not run:
                         raise Unknown()
                     seen.add(run)
-                    if isinstance(routing, dict) and routing.get('harness') == 't3' \
-                            and item.get('state') in RUN_STATES and text_of(routing.get('thread_id')):
-                        found.setdefault(routing['thread_id'], run)
+                    if not isinstance(routing, dict) or routing.get('harness') != 't3' \
+                            or item.get('state') not in RUN_STATES or not text_of(routing.get('thread_id')):
+                        continue
+                    thread_id = routing['thread_id']
+                    routed.setdefault(thread_id, run)
+                    if item.get('harness_kind') == 't3' and item.get('external_run_id') == thread_id:
+                        own.setdefault(thread_id, run)
                 if len(seen) >= total:
-                    return found
+                    return own, routed
                 offset += len(items)
                 if not items or offset >= total:
                     break
@@ -928,41 +953,43 @@ class Gate:
             return any(row['issue_id'] is not None for row in rows)
         return self.cached(choice, f'link {thread_id}', fetch)
 
-    def refuses_end(self, choice, run_id, thread_id):
-        """True only when Atoll is certain to refuse an end for this closed run, creating nothing."""
+    def closed_own_run(self, choice, run_id, thread_id):
+        """Is this a closed run that was made for the thread? Read afresh."""
         data = self.read(choice, f"executions/{urllib.parse.quote(run_id, safe='')}", gone=(403, 404))
         if data is None:
             return False
         run = data.get('execution')
         if not isinstance(run, dict) or not text_of(run.get('state')):
             raise Unknown()
-        # A run that holds the thread by routing alone is forgotten once closed: a new one would be made.
-        if run['state'] not in CLOSED_STATES or run.get('harness_kind') != 't3' \
-                or run.get('external_run_id') != thread_id:
+        return run['state'] in CLOSED_STATES and run.get('harness_kind') == 't3' \
+            and run.get('external_run_id') == thread_id
+
+    def newest_is_ours(self, choice, thread_id, posted):
+        """Is the newest event Atoll has of the thread one of these? Read afresh. Then no other sender's
+        event, which could have closed a run, came after ours."""
+        data = self.read(choice, f"agent-threads?thread_id={urllib.parse.quote(thread_id, safe='')}&limit=100")
+        row = next((r for r in each(data.get('threads'))
+                    if r.get('harness') == 't3' and r.get('thread_id') == thread_id), None)
+        if row is None:
             return False
-        if run['state'] == 'cancelled':
-            return True
-        # Atoll opens a new run after one that an agent event (a hook's `done`) closed.
-        issue = text_of(run.get('issue_id'))
-        data = issue and self.read(choice, f"agent-threads?issue={urllib.parse.quote(issue, safe='')}",
-                                   gone=(403, 404))
-        if not data:
+        events = each(row.get('events'))
+        if not events:
             return False
-        events = [e for row in each(data.get('threads')) for e in each(row.get('events'))]
-        return len(events) < TIMELINE_LIMIT and not any(
-            e.get('execution_id') == run_id and e.get('transition_result') in ('applied_succeeded', 'applied_failed')
-            for e in events)
+        if not text_of(events[0].get('event_id')):
+            raise Unknown()
+        return events[0]['event_id'] in posted
 
     def start(self, thread_id, ancestors, order):
         """(profile, run id) that a turn_started may use, or (None, None) when there is no run."""
         self.local.oldest, unknown = self.clock(), None
         for choice in order:
             try:
-                runs = self.runs(choice)
-                if thread_id in runs:
-                    return choice, runs[thread_id]
-                # A sub-agent counts for its parent's run, but only without a task link of its own.
-                above = next((runs[a] for a in ancestors if a in runs), None)
+                own, routed = self.runs(choice)
+                if thread_id in own:
+                    return choice, own[thread_id]
+                # A sub-agent counts for its parent's run, but only without a task link of its own. Such an
+                # event is unlinked and can create nothing, so the parent's run may hold it by routing alone.
+                above = next((routed[a] for a in ancestors if a in routed), None)
                 if above and not self.linked(choice, thread_id):
                     return choice, above
             except Unknown as error:
@@ -971,16 +998,22 @@ class Gate:
             raise unknown
         return None, None
 
-    def end(self, thread_id, ancestors, run_id, run_profile, order):
+    def end(self, thread_id, ancestors, start, order):
         """The profile that a turn_ended may use, or None when it must not be sent."""
         self.local.oldest, unknown = self.clock(), None
         for choice in order:
             try:
+                # A start without an answer: end it only when Atoll shows that it has it.
+                if not start['accepted'] and not self.newest_is_ours(choice, thread_id, start['posted']):
+                    continue
                 if ancestors and not self.linked(choice, thread_id):
                     return choice
-                if thread_id in self.runs(choice):
+                own, routed = self.runs(choice)
+                if thread_id in own:
                     return choice
-                if run_id and choice['profile'] == run_profile and self.refuses_end(choice, run_id, thread_id):
+                if thread_id not in routed and choice['profile'] == start['profile'] \
+                        and self.closed_own_run(choice, start['run_id'], thread_id) \
+                        and self.newest_is_ours(choice, thread_id, start['posted']):
                     return choice
             except Unknown as error:
                 unknown = error
@@ -1136,20 +1169,16 @@ class Sender:
 
     def send_event(self, event, data, order):
         """Asks the gate again (the answer is at most 10 s old), then posts."""
-        turn = self.store.one('SELECT * FROM turns WHERE key = ?', event['turn_key'])
-        # Of the accepted start: (run id, profile). An end without one has nothing to end.
-        run = data['run']
-        if not run and turn and turn['accepted']:
-            run = turn['run_id'], turn['run_profile']
+        start = self.store.start_of(data['start'])
         run_id = None
         try:
             if data['kind'] == 'turn_started':
                 choice, run_id = self.gate.start(data['thread_id'], data['ancestors'], order)
-            elif run:
-                choice = self.gate.end(data['thread_id'], data['ancestors'], *run, order)
-                run_id = run[0]
+            elif start:
+                choice = self.gate.end(data['thread_id'], data['ancestors'], start, order)
+                run_id = start['run_id']
             else:
-                choice = None
+                choice = None            # no start, nothing to end
         except Unknown as error:
             with self.store.tx():
                 return self.retry(event, data, 'skip unknown', error.until)
@@ -1160,10 +1189,10 @@ class Sender:
             if not choice:
                 store.run('DELETE FROM outbox WHERE id = ?', event['id'])
                 if data['kind'] == 'turn_started':
-                    # Not started after all: it can start again when a run appears.
+                    # It can start again when a run appears. A try without an answer stays on record.
                     store.run("UPDATE turns SET phase = 'gated', check_at = ?, decision = 'skip no-run' "
                               "WHERE key = ? AND phase = 'open'", now + RUN_CHECK, event['turn_key'])
-                nothing_to_end = data['kind'] == 'turn_ended' and not run
+                nothing_to_end = data['kind'] == 'turn_ended' and not start
                 return self.log.event(event['bot'], data, 'skip never-started' if nothing_to_end else 'skip no-run')
             if not data['live']:
                 self.accepted(event, data, choice, run_id)
@@ -1172,25 +1201,45 @@ class Sender:
             if until or self.gate.stale():     # slow reads: ask again, with fresh answers
                 return self.defer(event, until or now)
             store.count(choice['profile'], 'post', now)
+            self.posting(event, data, choice, run_id)
         body = build_body(event['event_id'], data, choice['alias'], not event['no_runtime'])
         url = f"{choice['base']}/api/orgs/{urllib.parse.quote(choice['org'], safe='')}/agent-events"
         status, headers, text = request(url, choice['key'], self.time_left(), body)
         with self.store.tx():
             self.settle(event, data, choice, run_id, status, headers, text)
 
+    def record_of(self, data):
+        return self.store.start_of(data['start']) or {'accepted': 0, 'run_id': None, 'profile': None, 'posted': []}
+
+    def posting(self, event, data, choice, run_id):
+        """Written before the POST, so that a lost answer or a crash leaves "Atoll may have it"."""
+        record = self.record_of(data)
+        if data['kind'] == 'turn_started':
+            record.update(run_id=run_id, profile=choice['profile'])
+        if event['event_id'] not in record['posted']:
+            record['posted'].append(event['event_id'])
+        self.store.save_start(data['start'], event['turn_key'], record)
+        self.store.run('UPDATE outbox SET unsure = unsure + 1 WHERE id = ?', event['id'])
+
+    def not_recorded(self, event, data):
+        """A definite refusal. It says nothing about an earlier try that got no answer."""
+        self.store.run('UPDATE outbox SET unsure = ? WHERE id = ?', event['unsure'], event['id'])
+        record = self.store.start_of(data['start'])
+        if record and not event['unsure'] and event['event_id'] in record['posted']:
+            record['posted'].remove(event['event_id'])
+            self.store.save_start(data['start'], event['turn_key'], record)
+
     def accepted(self, event, data, choice, run_id):
         self.store.run('DELETE FROM outbox WHERE id = ?', event['id'])
         if data['live']:
             self.store.thread(event['thread_id'], self.clock())
             self.store.run('UPDATE threads SET owner = ? WHERE thread_id = ?', choice['profile'], event['thread_id'])
+        record = self.record_of(data)
         if data['kind'] == 'turn_started':
             # The run is remembered: its end is judged by what became of it.
-            self.store.run('UPDATE turns SET accepted = 1, run_id = ?, run_profile = ? WHERE key = ?',
-                           run_id, choice['profile'], event['turn_key'])
-            # An end that is already waiting takes the proof with it, like one queued from now on.
-            self.store.run("UPDATE outbox SET data = json_set(data, '$.run', json_array(?, ?)) "
-                           "WHERE turn_key = ? AND json_extract(data, '$.kind') = 'turn_ended'",
-                           run_id, choice['profile'], event['turn_key'])
+            record.update(accepted=1, run_id=run_id, profile=choice['profile'])
+        record['posted'] = [event['event_id']]
+        self.store.save_start(data['start'], event['turn_key'], record)
 
     def retry(self, event, data, why, until=None, least=0):
         """Keeps the event: until a known time, else with a backoff."""
@@ -1206,10 +1255,14 @@ class Sender:
     def settle(self, event, data, choice, run_id, status, headers, text):
         store, now = self.store, self.clock()
         bot = event['bot']
-        # 409 closed thread is the normal answer to the end of a run that the agent closed.
-        if status and 200 <= status < 300 or status == 409 and 'EXECUTION_THREAD_CLOSED' in error_codes(text)[0]:
+        # 409 closed thread is the normal answer to the end of a run that the agent closed. For a start it
+        # is a refusal like any other 4xx.
+        closed = status == 409 and data['kind'] == 'turn_ended' and 'EXECUTION_THREAD_CLOSED' in error_codes(text)[0]
+        if status and 200 <= status < 300 or closed:
             self.accepted(event, data, choice, run_id)
             return self.log.event(bot, data, status)
+        if status and 400 <= status < 500 and status != 408:
+            self.not_recorded(event, data)
         if status == 400 and not event['no_runtime'] and rejects_runtime(text):
             store.run('UPDATE outbox SET no_runtime = 1 WHERE id = ?', event['id'])
             return self.log.event(bot, data, '400-retry-without-runtime')
@@ -1371,9 +1424,10 @@ def status(paths):
     if database.exists():
         db = sqlite3.connect(f'file:{urllib.parse.quote(str(database.resolve()))}?mode=ro', uri=True, timeout=5)
         try:
-            turns = db.execute("SELECT count(*) FROM turns WHERE phase = 'open' "
-                               "OR phase = 'gated' AND accepted = 1").fetchone()[0]
-            waiting = db.execute("SELECT count(*) FROM turns WHERE phase = 'gated' AND accepted = 0").fetchone()[0]
+            started = "EXISTS (SELECT 1 FROM starts WHERE id = turns.key || '#' || turns.cycle)"
+            turns = db.execute(f"SELECT count(*) FROM turns WHERE phase = 'open' "
+                               f"OR phase = 'gated' AND {started}").fetchone()[0]
+            waiting = db.execute(f"SELECT count(*) FROM turns WHERE phase = 'gated' AND NOT {started}").fetchone()[0]
             outbox = db.execute('SELECT count(*) FROM outbox').fetchone()[0]
             error = db.execute("SELECT v FROM meta WHERE k = 'last_error'").fetchone()
         finally:
