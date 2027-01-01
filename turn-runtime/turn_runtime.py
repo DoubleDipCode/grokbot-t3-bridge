@@ -66,12 +66,14 @@ WORKERS = 4
 RUN_CHECK = 15           # seconds between looks for the run of a turn that has none
 SNAPSHOT_AGE = 10        # what is read from Atoll counts this long before a send
 LINK_AGE = 2             # "this sub-agent has no task link" counts only this long
+REPORT_LIMIT, REPORT_PAGES = 999, 10   # Atoll's event report; longer counts as unknown
+CLOCK_MARGIN = 300       # the report is read from this long before our start was posted
 READ_RATE = 30           # reads a minute per profile
 PAGES = 20               # of 100 active runs: more than that counts as unknown
 READ_MAX = 4 << 20
 ANCESTORS = 5
 
-# Of an outbox row (o): does it belong to a start that Atoll has, or may have (a POST without an answer)?
+# Of an outbox row (o): was a start of its turn ever posted? Then Atoll has it, or may have.
 HELD = "EXISTS (SELECT 1 FROM starts WHERE id = json_extract(o.data, '$.start'))"
 
 
@@ -117,15 +119,14 @@ CREATE TABLE IF NOT EXISTS threads (
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, turn_key TEXT NOT NULL, bot TEXT NOT NULL,
   event_id TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-  next_at REAL NOT NULL DEFAULT 0, refused TEXT NOT NULL DEFAULT '', no_runtime INTEGER NOT NULL DEFAULT 0,
-  unsure INTEGER NOT NULL DEFAULT 0);
+  next_at REAL NOT NULL DEFAULT 0, refused TEXT NOT NULL DEFAULT '', no_runtime INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS outbox_thread ON outbox(thread_id, id);
 CREATE INDEX IF NOT EXISTS outbox_turn ON outbox(turn_key);
--- What Atoll has, or may have, of a turn's start. cycle: `off` then `on` starts a turn a second time.
--- posted: the events of this service that may be the newest one Atoll has of the turn.
+-- A start that was posted. cycle: `off` then `on` starts a turn a second time. since: when it was first
+-- posted. ids: the turn_started events posted for it.
 CREATE TABLE IF NOT EXISTS starts (
   id TEXT PRIMARY KEY, turn_key TEXT NOT NULL, accepted INTEGER NOT NULL, run_id TEXT, profile TEXT,
-  posted TEXT NOT NULL);
+  since REAL NOT NULL, ids TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (profile TEXT NOT NULL, kind TEXT NOT NULL, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS pauses (profile TEXT PRIMARY KEY, until REAL NOT NULL);
 '''
@@ -171,6 +172,10 @@ def read_json(path):
     except (OSError, ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def event_id(turn_key, number):
+    return str(uuid.uuid5(NAMESPACE, f'{turn_key}\n{number}'))
 
 
 def start_id(turn):
@@ -386,15 +391,9 @@ class Store:
                  *[turn[c] for c in columns], turn['key'])
 
     def start_of(self, start):
-        """The record of a start that Atoll has or may have, or None."""
+        """The record of a start that was posted, or None."""
         row = self.one('SELECT * FROM starts WHERE id = ?', start)
-        return row and dict(row, posted=json.loads(row['posted']))
-
-    def save_start(self, start, turn_key, record):
-        if not record['accepted'] and not record['posted']:
-            return self.run('DELETE FROM starts WHERE id = ?', start)
-        self.run('INSERT OR REPLACE INTO starts VALUES (?, ?, ?, ?, ?, ?)', start, turn_key, record['accepted'],
-                 record['run_id'], record['profile'], json.dumps(record['posted']))
+        return row and dict(row, ids=json.loads(row['ids']))
 
     def queue(self, log, turn, kind, at, now, status=None):
         """Puts one event of a turn in the outbox. Returns the time it carries. Call inside tx()."""
@@ -412,7 +411,7 @@ class Store:
             return at
         self.run('INSERT INTO outbox(thread_id, turn_key, bot, event_id, data, created) VALUES (?,?,?,?,?,?)',
                  turn['thread_id'], turn['key'], turn['bot'],
-                 str(uuid.uuid5(NAMESPACE, f"{turn['key']}\n{turn['n']}")), json.dumps(data), now)
+                 event_id(turn['key'], turn['n']), json.dumps(data), now)
         # Bounded: whole turns go, those whose start Atoll cannot have first.
         while self.one('SELECT count(*) AS n FROM outbox')['n'] > OUTBOX_MAX:
             victim = self.one(f'SELECT turn_key AS key FROM outbox o ORDER BY {HELD}, id LIMIT 1')
@@ -899,56 +898,52 @@ class Gate:
             raise Unknown()
         return data
 
-    def cached(self, choice, what, fetch):
-        """fetch(), at most SNAPSHOT_AGE old; a failure is remembered as long."""
+    def runs(self, choice):
+        """read_runs(), at most SNAPSHOT_AGE old and kept per profile; a failure is remembered as long."""
+        profile = choice['profile']
         with self.guard:
-            lock = self.locks.setdefault(choice['profile'], threading.Lock())
+            lock = self.locks.setdefault(profile, threading.Lock())
         with lock:                       # one read at a time per profile, the others use its answer
-            key, now = (choice['profile'], what), self.clock()
-            hit = self.cache.get(key)
+            now, hit = self.clock(), self.cache.get(profile)
             if not hit or not 0 <= now - hit[0] <= SNAPSHOT_AGE:
                 try:
-                    hit = now, fetch(), None
+                    hit = now, self.read_runs(choice), None
                 except Unknown as error:
                     hit = now, None, error
-                if len(self.cache) > 500:
-                    self.cache = {k: v for k, v in list(self.cache.items()) if now - v[0] <= SNAPSHOT_AGE}
-                self.cache[key] = hit
+                self.cache[profile] = hit
         self.local.oldest = min(self.local.oldest, hit[0])
         if hit[2]:
             raise Unknown(hit[2].until)
         return hit[1]
 
-    def runs(self, choice):
+    def read_runs(self, choice):
         """The agent's active runs, from all pages, as two maps of thread id -> run id. own: the run was
         made for the thread (Atoll finds it again once it is closed, and refuses another event).
         routed: any run that holds the thread now."""
-        def fetch():
-            own, routed, seen, offset = {}, {}, set(), 0
-            for _ in range(PAGES):
-                data = self.read(choice, f'executions?active=true&limit=100&offset={offset}')
-                items, total = each(data.get('executions')), data.get('total')
-                if type(total) is not int:
+        own, routed, seen, offset = {}, {}, set(), 0
+        for _ in range(PAGES):
+            data = self.read(choice, f'executions?active=true&limit=100&offset={offset}')
+            items, total = each(data.get('executions')), data.get('total')
+            if type(total) is not int:
+                raise Unknown()
+            for item in items:
+                run, routing = text_of(item.get('id')), item.get('routing')
+                if not run:
                     raise Unknown()
-                for item in items:
-                    run, routing = text_of(item.get('id')), item.get('routing')
-                    if not run:
-                        raise Unknown()
-                    seen.add(run)
-                    if not isinstance(routing, dict) or routing.get('harness') != 't3' \
-                            or item.get('state') not in RUN_STATES or not text_of(routing.get('thread_id')):
-                        continue
-                    thread_id = routing['thread_id']
-                    routed.setdefault(thread_id, run)
-                    if item.get('harness_kind') == 't3' and item.get('external_run_id') == thread_id:
-                        own.setdefault(thread_id, run)
-                if len(seen) >= total:
-                    return own, routed
-                offset += len(items)
-                if not items or offset >= total:
-                    break
-            raise Unknown()              # runs are missing from what was read
-        return self.cached(choice, 'runs', fetch)
+                seen.add(run)
+                if not isinstance(routing, dict) or routing.get('harness') != 't3' \
+                        or item.get('state') not in RUN_STATES or not text_of(routing.get('thread_id')):
+                    continue
+                thread_id = routing['thread_id']
+                routed.setdefault(thread_id, run)
+                if item.get('harness_kind') == 't3' and item.get('external_run_id') == thread_id:
+                    own.setdefault(thread_id, run)
+            if len(seen) >= total:
+                return own, routed
+            offset += len(items)
+            if not items or offset >= total:
+                break
+        raise Unknown()                  # runs are missing from what was read
 
     def linked(self, choice, thread_id):
         """Does the thread have a task link of its own? Never cached, and always the last read before a
@@ -974,22 +969,30 @@ class Gate:
         return run['state'] in CLOSED_STATES and run.get('harness_kind') == 't3' \
             and run.get('external_run_id') == thread_id
 
-    def newest_is_ours(self, choice, thread_id, posted):
-        """Is the newest event Atoll has of the thread one of these, and did Atoll take no other word since?
-        Read afresh. Then no other sender's event, which could have closed a run, came after ours."""
-        data = self.read(choice, f"agent-threads?thread_id={urllib.parse.quote(thread_id, safe='')}&limit=100")
-        row = next((r for r in each(data.get('threads'))
-                    if r.get('harness') == 't3' and r.get('thread_id') == thread_id), None)
-        # "Newest" goes by time, but Atoll also takes an event that is older in time and higher in number
-        # (a slow hook). The word of the last event it took shows that: ours are `running` and STATUSES.
-        if row is None or row.get('last_status_word') not in ('running', *STATUSES):
-            return False
-        events = each(row.get('events'))
-        if not events:
-            return False
-        if not text_of(events[0].get('event_id')):
-            raise Unknown()
-        return events[0]['event_id'] in posted
+    def history(self, choice, thread_id, start):
+        """The thread's rows of Atoll's event report (every event, in the order the database took it) since
+        shortly before the start was posted. None when the start is not among them: Atoll never recorded
+        it. Read afresh; Unknown unless the report is whole."""
+        since = iso(int((start['since'] - CLOCK_MARGIN) * 1000))
+        rows = {}
+        for _ in range(REPORT_PAGES):
+            data = self.read(choice, f"agent-events/report?since={urllib.parse.quote(since, safe='')}"
+                                     f'&limit={REPORT_LIMIT}')
+            page, truncated = each(data.get('events')), data.get('truncated')
+            if type(truncated) is not bool or not all(
+                    text_of(row.get('event_id')) and text_of(row.get('received_at'))
+                    and isinstance(row.get('thread_id'), str)
+                    and isinstance(row.get('transition', 0), (str, type(None))) for row in page):
+                raise Unknown()
+            known = len(rows)
+            rows.update((row['event_id'], row) for row in page)
+            if not truncated:
+                found = [row for row in rows.values() if row['thread_id'] == thread_id]
+                return found if any(row['event_id'] in start['ids'] for row in found) else None
+            if len(rows) == known:
+                break
+            since = page[-1]['received_at']       # inclusive: repeats are dropped by id
+        raise Unknown()
 
     def start(self, thread_id, ancestors, order):
         """(profile, run id) that a turn_started may use, or (None, None) when there is no run."""
@@ -1017,23 +1020,40 @@ class Gate:
         unknown = None
         for choice in order:
             try:
-                # A start without an answer: end it only when Atoll shows that it has it.
-                if not start['accepted'] and not self.newest_is_ours(choice, thread_id, start['posted']):
-                    continue
-                if ancestors and not self.linked(choice, thread_id):
-                    return choice
-                own, routed = self.runs(choice)
-                if thread_id in own:
-                    return choice
-                if thread_id not in routed and choice['profile'] == start['profile'] \
-                        and self.closed_own_run(choice, start['run_id'], thread_id) \
-                        and self.newest_is_ours(choice, thread_id, start['posted']):
+                if self.may_end(choice, thread_id, ancestors, start):
                     return choice
             except Unknown as error:
                 unknown = error
         if unknown:
             raise unknown
         return None
+
+    def may_end(self, choice, thread_id, ancestors, start):
+        # A start without an answer (not accepted) is ended only when Atoll shows that it has it.
+        if ancestors:
+            if not start['accepted'] and self.history(choice, thread_id, start) is None:
+                return False
+            if not self.linked(choice, thread_id):
+                return True
+        own, routed = self.runs(choice)
+        active = thread_id in own
+        if not active and (thread_id in routed or choice['profile'] != start['profile']
+                           or not self.closed_own_run(choice, start['run_id'], thread_id)):
+            return False
+        if active and start['accepted']:
+            return True
+        # Read after the run was seen closed, so that an event that closed it is in the report.
+        rows = self.history(choice, thread_id, start)
+        if rows is None or active:
+            return rows is not None
+        # After a run that an event closed, Atoll opens a new one for the next event.
+        if any(row['transition'] in ('applied_succeeded', 'applied_failed') for row in rows):
+            return False
+        pending = {row['event_id'] for row in rows if row['transition'] is None}
+        turns = self.store.all('SELECT key, n FROM turns WHERE thread_id = ?', thread_id)
+        if pending - {event_id(turn['key'], n) for turn in turns for n in range(1, turn['n'] + 1)}:
+            raise Unknown()                       # Atoll has not applied another sender's event yet
+        return True
 
 
 class Sender:
@@ -1217,45 +1237,31 @@ class Sender:
             if self.gate.stale():              # slow reads: ask again, with fresh answers
                 return self.retry(event, data, 'skip stale')
             store.count(choice['profile'], 'post', now)
-            self.posting(event, data, choice, run_id)
+            if data['kind'] == 'turn_started':
+                self.remember_start(event, data, choice, run_id)
         body = build_body(event['event_id'], data, choice['alias'], not event['no_runtime'])
         url = f"{choice['base']}/api/orgs/{urllib.parse.quote(choice['org'], safe='')}/agent-events"
         status, headers, text = request(url, choice['key'], self.time_left(), body)
         with self.store.tx():
             self.settle(event, data, choice, run_id, status, headers, text)
 
-    def record_of(self, data):
-        return self.store.start_of(data['start']) or {'accepted': 0, 'run_id': None, 'profile': None, 'posted': []}
-
-    def posting(self, event, data, choice, run_id):
-        """Written before the POST, so that a lost answer or a crash leaves "Atoll may have it"."""
-        record = self.record_of(data)
-        if data['kind'] == 'turn_started':
-            record.update(run_id=run_id, profile=choice['profile'])
-        if event['event_id'] not in record['posted']:
-            record['posted'].append(event['event_id'])
-        self.store.save_start(data['start'], event['turn_key'], record)
-        self.store.run('UPDATE outbox SET unsure = unsure + 1 WHERE id = ?', event['id'])
-
-    def not_recorded(self, event, data):
-        """A definite refusal. It says nothing about an earlier try that got no answer."""
-        self.store.run('UPDATE outbox SET unsure = ? WHERE id = ?', event['unsure'], event['id'])
-        record = self.store.start_of(data['start'])
-        if record and not event['unsure'] and event['event_id'] in record['posted']:
-            record['posted'].remove(event['event_id'])
-            self.store.save_start(data['start'], event['turn_key'], record)
+    def remember_start(self, event, data, choice, run_id, accepted=False):
+        """Written before a turn_started is posted, so that a lost answer or a crash still leaves it on
+        record; and again when Atoll takes it. The run is remembered: its end is judged by what became of it."""
+        record = self.store.start_of(data['start']) or {'accepted': 0, 'since': self.clock(), 'ids': []}
+        record['accepted'] = int(accepted or record['accepted'])
+        if event['event_id'] not in record['ids']:
+            record['ids'].append(event['event_id'])
+        self.store.run('INSERT OR REPLACE INTO starts VALUES (?, ?, ?, ?, ?, ?, ?)', data['start'], event['turn_key'],
+                       record['accepted'], run_id, choice['profile'], record['since'], json.dumps(record['ids']))
 
     def accepted(self, event, data, choice, run_id):
         self.store.run('DELETE FROM outbox WHERE id = ?', event['id'])
         if data['live']:
             self.store.thread(event['thread_id'], self.clock())
             self.store.run('UPDATE threads SET owner = ? WHERE thread_id = ?', choice['profile'], event['thread_id'])
-        record = self.record_of(data)
         if data['kind'] == 'turn_started':
-            # The run is remembered: its end is judged by what became of it.
-            record.update(accepted=1, run_id=run_id, profile=choice['profile'])
-        record['posted'] = [event['event_id']]
-        self.store.save_start(data['start'], event['turn_key'], record)
+            self.remember_start(event, data, choice, run_id, accepted=True)
 
     def retry(self, event, data, why, until=None, least=0):
         """Keeps the event: until a known time, else with a backoff."""
@@ -1277,8 +1283,6 @@ class Sender:
         if status and 200 <= status < 300 or closed:
             self.accepted(event, data, choice, run_id)
             return self.log.event(bot, data, status)
-        if status and 400 <= status < 500 and status != 408:
-            self.not_recorded(event, data)
         if status == 400 and not event['no_runtime'] and rejects_runtime(text):
             store.run('UPDATE outbox SET no_runtime = 1 WHERE id = ?', event['id'])
             return self.log.event(bot, data, '400-retry-without-runtime')
