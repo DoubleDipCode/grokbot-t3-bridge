@@ -1,0 +1,18 @@
+# Written by turn-runtime.sh install; @DIR@ is the install folder.
+# No dependency on t3code.service: the program waits for T3's database by itself.
+[Unit]
+Description=Report the tool and model of each T3 turn to Atoll
+
+[Service]
+Environment="GROKBOT_TURN_DIR=@DIR@"
+ExecStart=/usr/bin/env python3 "@DIR@/turn_runtime.py"
+Restart=always
+RestartSec=10
+TimeoutStopSec=10
+Nice=10
+MemoryMax=200M
+CPUQuota=25%
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
