@@ -36,6 +36,13 @@ With [Atoll](docs/atoll.md) the hook reports each ping there first and keeps the
 direct post as the fallback. The marker can then be `.atoll` with the issue the
 thread works on, and the status file `.atoll-status`.
 
+## Optional: report each turn's tool and model to Atoll
+
+A separate small service (Linux, T3 Code) tells Atoll which tool and model ran each turn that has a run
+there, without titles, messages or paths, without waking a bot and without creating runs. It is not part of
+`install.sh` and starts in dry-run. See
+[docs/turn-runtime.md](docs/turn-runtime.md); `turn-runtime.sh off` stops it.
+
 ## Marker and status files
 
 A bot marks a worktree with `.t3-callback` (one line: the bot name) and the agent
@@ -146,6 +153,7 @@ hooks/registry-lib.sh     thread registry (threads.sqlite): finds the T3 thread 
                           routes marker-less sub-threads to their parent's bot, lists T3's pending approvals
 hooks/set-webhook.sh      stores one bot's webhook (Grok Bot URL + auth, or OpenBot URL + signing secret) in a chmod 600 file
 hooks/openbot-sign.py     signs an OpenBot webhook request for notify.sh (secret via stdin, never argv)
+turn-runtime/             optional service: tool and model of each T3 turn to Atoll (docs/turn-runtime.md)
 examples/config.example   optional local config (copy to ~/.grokbot-hooks/config)
 docs/t3-mcp-setup.md      connecting T3 Code's MCP to Grok Bot, and the tools bots use
 docs/hooks.md             hook config per harness, payload schema, debugging

@@ -1,0 +1,29 @@
+{
+  "mode": "dry-run",
+  "only_bots": ["grokky"],
+  "allowed_orgs": ["aeaa01a9-7251-4fa6-b7c3-e525175d0cfb"],
+  "poll_seconds": 1,
+  "bots": {
+    "tidey": [{"profile": "tidey"}, {"profile": "tidey-code"}],
+    "coily": [{"profile": "coily"}],
+    "hoppy": [{"profile": "hoppy"}],
+    "glowy": [{"profile": "glowy"}],
+    "raddy": [{"profile": "raddy"}],
+    "rooty": [{"profile": "rooty"}],
+    "climby": [{"profile": "climby"}],
+    "fitty": [{"profile": "fitty"}],
+    "scouty": [{"profile": "scouty"}],
+    "tendy": [{"profile": "tendy"}],
+    "quanty": [{"profile": "quanty"}],
+    "ranky": [{"profile": "ranky-main", "alias": "ranky"}],
+    "posty": [{"profile": "posty"}],
+    "linky": [{"profile": "linky"}],
+    "homey": [{"profile": "homey"}],
+    "blendy": [{"profile": "blendy"}],
+    "keepy": [{"profile": "keepy"}],
+    "learny": [{"profile": "learny"}],
+    "grokky": [{"profile": "grokky"}],
+    "merly": [{"profile": "merly"}],
+    "keynes": [{"profile": "keynes"}]
+  }
+}
