@@ -39,8 +39,8 @@ thread works on, and the status file `.atoll-status`.
 ## Optional: report each turn's tool and model to Atoll
 
 A separate small service (Linux, T3 Code) tells Atoll which tool and model ran each turn that has a run
-there, without titles, messages or paths, without waking a bot and without creating runs. It is not part of
-`install.sh` and starts in dry-run. See
+there, without titles, messages or paths, without waking a bot and without changing or creating runs. It is
+not part of `install.sh` and starts in dry-run. See
 [docs/turn-runtime.md](docs/turn-runtime.md); `turn-runtime.sh off` stops it.
 
 ## Marker and status files
